@@ -44,7 +44,10 @@ function unavailable(error: unknown) {
 
 function rpc<K extends keyof Commands>(socketPath: string, method: K, args: Parameters<Commands[K]>): Promise<Awaited<ReturnType<Commands[K]>>> {
   return new Promise((resolveReply, rejectReply) => {
-    const req = request({ socketPath, path: "/rpc", method: "POST", headers: { "Content-Type": "application/json" } }, response => {
+    // agent:false = a fresh connection per call. A pooled keep-alive connection to a
+    // service that has since died fails with ECONNRESET (not retried, since a reply may
+    // be lost); a fresh one fails with ENOENT/ECONNREFUSED, which safely relaunches it.
+    const req = request({ socketPath, path: "/rpc", method: "POST", agent: false, headers: { "Content-Type": "application/json" } }, response => {
       const chunks: Buffer[] = [];
       response.on("data", chunk => chunks.push(Buffer.from(chunk)));
       response.once("error", rejectReply);

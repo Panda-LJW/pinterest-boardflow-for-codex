@@ -37937,7 +37937,7 @@ function unavailable(error62) {
 }
 function rpc(socketPath, method, args) {
   return new Promise((resolveReply, rejectReply) => {
-    const req = request({ socketPath, path: "/rpc", method: "POST", headers: { "Content-Type": "application/json" } }, (response) => {
+    const req = request({ socketPath, path: "/rpc", method: "POST", agent: false, headers: { "Content-Type": "application/json" } }, (response) => {
       const chunks = [];
       response.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
       response.once("error", rejectReply);
