@@ -11,6 +11,7 @@ import { InboxService } from "./inbox.js";
 import { ReferenceError, ReferenceSessions } from "./references.js";
 import { startLocalPanelServer, type LocalPanelServerHandle } from "./local-panel-server.js";
 import { readState, writeState } from "./persistent-state.js";
+import { appDirectory, controlEndpoint, isWindows, userKey } from "./platform.js";
 
 type Summary = ReturnType<InboxService["getSummary"]>;
 type Address = Pick<LocalPanelServerHandle, "host" | "port" | "url">;
@@ -30,10 +31,11 @@ export function daemonPaths(inbox = new InboxService()) {
   const key = createHash("sha256").update(JSON.stringify([
     inbox.inboxRoot, inbox.stagingRoot, process.env.PINTEREST_PANEL_STATE_DIR ?? "default"
   ])).digest("hex").slice(0, 20);
-  const stateRoot = join(resolve(process.env.PINTEREST_PANEL_STATE_DIR ?? join(homedir(), "Library", "Application Support", "pinterest-reference-panel")), key);
+  const stateRoot = join(resolve(process.env.PINTEREST_PANEL_STATE_DIR ?? appDirectory("state")), key);
   // macOS Unix socket paths are limited to 104 bytes; never use the long plugin cache path.
-  const runtimeRoot = join(tmpdir(), `bf-${process.getuid?.() ?? "user"}-${key}`);
-  return { stateRoot, runtimeRoot, socket: join(runtimeRoot, "rpc.sock"), lock: join(runtimeRoot, "owner") };
+  // Windows listens on a per-user named pipe instead of a socket file.
+  const runtimeRoot = join(tmpdir(), `bf-${userKey()}-${key}`);
+  return { stateRoot, runtimeRoot, socket: controlEndpoint(runtimeRoot, key), lock: join(runtimeRoot, "owner") };
 }
 
 function unavailable(error: unknown) {
@@ -42,7 +44,10 @@ function unavailable(error: unknown) {
 
 function rpc<K extends keyof Commands>(socketPath: string, method: K, args: Parameters<Commands[K]>): Promise<Awaited<ReturnType<Commands[K]>>> {
   return new Promise((resolveReply, rejectReply) => {
-    const req = request({ socketPath, path: "/rpc", method: "POST", headers: { "Content-Type": "application/json" } }, response => {
+    // agent:false = a fresh connection per call. A pooled keep-alive connection to a
+    // service that has since died fails with ECONNRESET (not retried, since a reply may
+    // be lost); a fresh one fails with ENOENT/ECONNREFUSED, which safely relaunches it.
+    const req = request({ socketPath, path: "/rpc", method: "POST", agent: false, headers: { "Content-Type": "application/json" } }, response => {
       const chunks: Buffer[] = [];
       response.on("data", chunk => chunks.push(Buffer.from(chunk)));
       response.once("error", rejectReply);
@@ -63,6 +68,11 @@ function rpc<K extends keyof Commands>(socketPath: string, method: K, args: Para
     req.end(JSON.stringify({ method, args: parameters }));
   });
 }
+
+// Calls that are safe to send twice. Basket edits do not travel over this channel.
+// "open" counts only when it reopens an existing basket; without an id it creates one.
+const IDEMPOTENT_CALLS = new Set<keyof Commands>(["status", "stop", "summary", "page", "asset", "selection"]);
+const isIdempotent = (method: keyof Commands, args: unknown[]) => IDEMPOTENT_CALLS.has(method) || (method === "open" && typeof args[0] === "string");
 
 export class PanelDaemonClient {
   readonly paths = daemonPaths();
@@ -92,7 +102,8 @@ export class PanelDaemonClient {
       let exitCode: number | null = null;
       try {
         const child = spawn(process.execPath, [fileURLToPath(import.meta.url), "--panel-daemon"], {
-          detached: true, stdio: ["ignore", log, log], env: process.env
+          // windowsHide: without it a detached service opens a console window on Windows.
+          detached: true, stdio: ["ignore", log, log], env: process.env, windowsHide: true
         });
         child.once("error", error => { spawnError = error; });
         child.once("exit", code => { exitCode = code; });
@@ -117,9 +128,13 @@ export class PanelDaemonClient {
     try { return await rpc(this.paths.socket, method, args); }
     catch (error) {
       if (unavailable(error)) this.connected = false;
-      // Only retry a connection that was never established. A lost reply (reset/pipe)
-      // may belong to a committed mutation, so it must be returned to the caller.
-      if (!["ENOENT", "ECONNREFUSED"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+      // Retry a connection that was never established. A lost reply (reset/pipe) is
+      // retried only for idempotent calls: on Windows a just-killed service's named pipe
+      // can still accept a connection and then drop it ("socket hang up").
+      const code = (error as NodeJS.ErrnoException).code ?? "";
+      const neverConnected = ["ENOENT", "ECONNREFUSED"].includes(code);
+      const lostReply = ["ECONNRESET", "EPIPE"].includes(code) && isIdempotent(method, args);
+      if (!neverConnected && !lostReply) throw error;
       await this.ensure();
       return rpc(this.paths.socket, method, args);
     }
@@ -178,7 +193,7 @@ export async function runPanelDaemon() {
     await stopPanel();
     await inbox.close();
     await closingControl;
-    await rm(paths.socket, { force: true });
+    if (!isWindows()) await rm(paths.socket, { force: true });
     await rm(paths.lock, { recursive: true, force: true });
   })();
   const onSignal = (signal: string) => { log(`received ${signal}`); void close().then(() => process.exit(0), error => { log(String(error)); process.exit(1); }); };
@@ -212,7 +227,17 @@ export async function runPanelDaemon() {
       if (localPanel) return localPanel;
       if (!localPanelStart) localPanelStart = (async () => {
         // A saved port is never silently replaced: old URLs must remain meaningful.
-        const handle = await startLocalPanelServer({ inbox, references, port: preferredPort });
+        // After a crash the OS may hold the old listener briefly (Windows does), so retry
+        // EADDRINUSE for a few seconds before reporting the conflict.
+        let handle: LocalPanelServerHandle | undefined;
+        for (let attempt = 0; !handle; attempt++) {
+          try { handle = await startLocalPanelServer({ inbox, references, port: preferredPort }); }
+          catch (error) {
+            if (!preferredPort || (error as NodeJS.ErrnoException).code !== "EADDRINUSE" || attempt >= 30) throw error;
+            if (attempt === 0) log(`port ${preferredPort} busy, waiting for it to be released`);
+            await delay(200);
+          }
+        }
         try { writeState(portPath, { version: 1, port: handle.port, enabled: true }); }
         catch (error) { await handle.close(); throw error; }
         preferredPort = handle.port;
@@ -244,7 +269,7 @@ export async function runPanelDaemon() {
     await inbox.start();
     // Resume an existing web address on daemon recovery, before accepting MCP calls.
     if (saved?.port && saved.enabled !== false) await ensurePanel();
-    await rm(paths.socket, { force: true });
+    if (!isWindows()) await rm(paths.socket, { force: true });
     control = createServer((req, res) => {
       void (async () => {
         if (req.method !== "POST" || req.url !== "/rpc") throw new Error("invalid RPC request");
@@ -271,7 +296,7 @@ export async function runPanelDaemon() {
       control!.once("error", rejectListen);
       control!.listen(paths.socket, () => { control!.off("error", rejectListen); resolveListen(); });
     });
-    chmodSync(paths.socket, 0o600);
+    if (!isWindows()) chmodSync(paths.socket, 0o600);
     log(`service ready pid=${process.pid}`);
   } catch (error) {
     await close();
