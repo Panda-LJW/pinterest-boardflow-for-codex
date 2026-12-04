@@ -347,10 +347,13 @@ test("concurrent MCP hosts share one service and recover the same URL and basket
   await writeFile(join(inboxRoot, "asset__pin-1.jpg"), "image-fixture");
   const env = { ...process.env, PINTEREST_INBOX_DIR: inboxRoot, PINTEREST_PANEL_STATE_DIR: join(root, "state") };
   const clients = [];
+  const mcpStderr = [];
   async function connect() {
     const client = new Client({ name: "recovery-test", version: "1" });
     clients.push(client);
-    await client.connect(new StdioClientTransport({ command: process.execPath, args: ["dist/server.bundle.js"], cwd: pluginRoot, env, stderr: "pipe" }));
+    const transport = new StdioClientTransport({ command: process.execPath, args: ["dist/server.bundle.js"], cwd: pluginRoot, env, stderr: "pipe" });
+    transport.stderr?.on("data", chunk => mcpStderr.push(String(chunk)));
+    await client.connect(transport);
     return client;
   }
   try {
@@ -383,7 +386,7 @@ test("concurrent MCP hosts share one service and recover the same URL and basket
       await new Promise(resolve => setTimeout(resolve, 20));
     }
     const recovered = await c.callTool({ name: "open_pinterest_inbox_web", arguments: { referenceSessionId: opened.referenceSessionId } });
-    assert.equal(recovered.isError, undefined, JSON.stringify(recovered) + serviceLogs(join(root, "state")));
+    assert.equal(recovered.isError, undefined, JSON.stringify(recovered) + serviceLogs(join(root, "state")) + "\n--- MCP stderr\n" + mcpStderr.join("").slice(-4000));
     assert.equal(recovered.structuredContent.url, opened.url);
     assert.notEqual(recovered.structuredContent.pid, opened.pid);
     const read = await c.callTool({ name: "get_pinterest_reference_selection", arguments: { referenceSessionId: opened.referenceSessionId, expectedRevision: 1 } });
