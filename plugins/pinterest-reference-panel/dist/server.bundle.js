@@ -37958,6 +37958,8 @@ function rpc(socketPath, method, args) {
     req.end(JSON.stringify({ method, args: parameters }));
   });
 }
+var IDEMPOTENT_CALLS = /* @__PURE__ */ new Set(["status", "stop", "summary", "page", "asset", "selection"]);
+var isIdempotent = (method, args) => IDEMPOTENT_CALLS.has(method) || method === "open" && typeof args[0] === "string";
 var PanelDaemonClient = class {
   paths = daemonPaths();
   starting = null;
@@ -38028,7 +38030,10 @@ var PanelDaemonClient = class {
       return await rpc(this.paths.socket, method, args);
     } catch (error62) {
       if (unavailable(error62)) this.connected = false;
-      if (!["ENOENT", "ECONNREFUSED"].includes(error62.code ?? "")) throw error62;
+      const code = error62.code ?? "";
+      const neverConnected = ["ENOENT", "ECONNREFUSED"].includes(code);
+      const lostReply = ["ECONNRESET", "EPIPE"].includes(code) && isIdempotent(method, args);
+      if (!neverConnected && !lostReply) throw error62;
       await this.ensure();
       return rpc(this.paths.socket, method, args);
     }

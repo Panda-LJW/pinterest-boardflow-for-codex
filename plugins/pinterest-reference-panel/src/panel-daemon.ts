@@ -69,6 +69,11 @@ function rpc<K extends keyof Commands>(socketPath: string, method: K, args: Para
   });
 }
 
+// Calls that are safe to send twice. Basket edits do not travel over this channel.
+// "open" counts only when it reopens an existing basket; without an id it creates one.
+const IDEMPOTENT_CALLS = new Set<keyof Commands>(["status", "stop", "summary", "page", "asset", "selection"]);
+const isIdempotent = (method: keyof Commands, args: unknown[]) => IDEMPOTENT_CALLS.has(method) || (method === "open" && typeof args[0] === "string");
+
 export class PanelDaemonClient {
   readonly paths = daemonPaths();
   private starting: Promise<void> | null = null;
@@ -123,9 +128,13 @@ export class PanelDaemonClient {
     try { return await rpc(this.paths.socket, method, args); }
     catch (error) {
       if (unavailable(error)) this.connected = false;
-      // Only retry a connection that was never established. A lost reply (reset/pipe)
-      // may belong to a committed mutation, so it must be returned to the caller.
-      if (!["ENOENT", "ECONNREFUSED"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+      // Retry a connection that was never established. A lost reply (reset/pipe) is
+      // retried only for idempotent calls: on Windows a just-killed service's named pipe
+      // can still accept a connection and then drop it ("socket hang up").
+      const code = (error as NodeJS.ErrnoException).code ?? "";
+      const neverConnected = ["ENOENT", "ECONNREFUSED"].includes(code);
+      const lostReply = ["ECONNRESET", "EPIPE"].includes(code) && isIdempotent(method, args);
+      if (!neverConnected && !lostReply) throw error;
       await this.ensure();
       return rpc(this.paths.socket, method, args);
     }

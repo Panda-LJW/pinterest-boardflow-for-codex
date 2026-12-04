@@ -63,3 +63,17 @@ test("status checks do not start a stopped service and RPC validation errors ret
   available = true;
   await assert.rejects(daemon.call("selection", "a".repeat(32), 1), error => error.status === 409 && error.message === "参考篮已变化");
 });
+
+test("a lost reply to an idempotent call relaunches the service and retries once", async t => {
+  let reopens = 0;
+  const calls = transport(t, message => {
+    if (message.method === "status") return ready;
+    reopens++;
+    // Windows: a just-killed service's pipe can accept a connection and then drop it.
+    return reopens === 1 ? Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }) : { result: { ok: true } };
+  });
+  const daemon = new PanelDaemonClient();
+  assert.equal((await daemon.call("open", "a".repeat(32))).ok, true);
+  assert.equal(reopens, 2);
+  assert.deepEqual(calls.map(call => call.method), ["status", "open", "status", "open"]);
+});
