@@ -47,10 +47,35 @@
     </div>
     <button id="stackPile" class="stack-pile" type="button"></button>
   </div>
-  <dialog id="previewDialog" class="preview-dialog" aria-labelledby="previewTitle">
-    <div class="preview-header"><span id="previewPosition" class="eyebrow">原图预览</span><button id="closePreview" class="icon-button" type="button" aria-label="关闭预览" autofocus>×</button></div>
-    <div id="previewStage" class="preview-stage"><p id="previewMessage" role="status">正在读取原图…</p><img id="previewImage" alt="" hidden><button id="previousPreview" class="preview-nav previous" type="button" aria-label="上一张">‹</button><button id="nextPreview" class="preview-nav next" type="button" aria-label="下一张">›</button></div>
-    <div class="preview-footer"><div class="preview-info"><h2 id="previewTitle"></h2><p id="previewMeta"></p><p id="previewFeedback" role="status"></p></div><div class="preview-actions"><button id="previewDelete" class="button danger" type="button" title="移到废纸篓（Delete）">删除</button><span id="previewCopy" class="preview-shortcut"><kbd>⌘C</kbd> 复制路径</span><button id="previewSelect" class="button primary" type="button">加入参考</button></div></div>
+  <dialog id="previewDialog" class="preview-dialog" aria-labelledby="previewTitle" autofocus>
+    <div class="preview-header">
+      <span id="previewPosition">原图预览</span>
+      <button id="closePreview" class="preview-control" type="button" aria-label="关闭预览">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+      </button>
+    </div>
+    <div id="previewStage" class="preview-stage">
+      <p id="previewMessage" role="status">正在读取原图…</p>
+      <img id="previewImage" alt="" hidden>
+    </div>
+    <button id="previousPreview" class="preview-control preview-nav previous" type="button" aria-label="上一张">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14.5 5-7 7 7 7"/></svg>
+    </button>
+    <button id="nextPreview" class="preview-control preview-nav next" type="button" aria-label="下一张">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9.5 5 7 7-7 7"/></svg>
+    </button>
+    <div class="preview-footer">
+      <div class="preview-info">
+        <h2 id="previewTitle"></h2>
+        <p id="previewMeta"></p>
+        <p id="previewFeedback" role="status"></p>
+      </div>
+      <div class="preview-actions">
+        <button id="previewDelete" class="button danger" type="button" title="移到废纸篓（Delete）">删除</button>
+        <span id="previewCopy" class="preview-shortcut"><kbd>⌘C</kbd> 复制路径</span>
+        <button id="previewSelect" class="button primary" type="button">加入参考</button>
+      </div>
+    </div>
   </dialog>
   <div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true"></div>
   <script type="module" src="/local-panel.js"></script>
