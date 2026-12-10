@@ -995,101 +995,197 @@ select:hover {
   color:var(--danger)
 }
 .preview-dialog {
-  width:min(940px,calc(100vw - 24px));
-  max-height:calc(100dvh - 24px);
-  margin:auto;
+  --preview-gutter:72px;
+  --preview-nav-size:44px;
+  --preview-muted:rgb(255 255 255 / 70%);
+  --accent-strong:#c40020;
+  position:fixed;
+  inset:0;
+  width:100%;
+  height:100dvh;
+  max-width:none;
+  max-height:none;
+  margin:0;
   padding:0;
   border:0;
-  border-radius:28px;
-  background:var(--surface);
-  color:var(--ink);
-  box-shadow:0 24px 100px #0005;
-  overflow:auto
+  outline:none;
+  overflow:hidden;
+  overscroll-behavior:contain;
+  background:transparent;
+  color-scheme:dark;
+  color:#fff
+}
+.preview-dialog[open] {
+  display:grid;
+  grid-template-rows:auto minmax(0,1fr) auto
 }
 .preview-dialog::backdrop {
-  background:#111b;
-  backdrop-filter:blur(4px)
+  background:rgb(6 6 6 / 96%);
+  backdrop-filter:blur(32px)
 }
-.preview-dialog[open]::backdrop {
-  animation:backdrop-enter var(--motion-feedback) ease-out both
-}
-.preview-dialog.is-closing::backdrop {
-  animation:backdrop-leave 130ms ease-in both
-}
-.help-menu[open] .help-popover,.empty-state-inner {
-  animation:material-enter var(--motion-enter) var(--ease-out)
+.preview-dialog button:focus-visible {
+  outline-color:#fff
 }
 .preview-header {
   justify-content:space-between;
-  padding:10px 14px
-}
-.preview-header .eyebrow {
-  margin:0
-}
-.preview-stage {
-  position:relative;
-  display:flex;
-  align-items:center;
-  justify-content:center;
-  min-height:240px;
-  height:min(65dvh,720px);
-  background:var(--paper)
-}
-.preview-stage>img {
-  max-width:100%;
-  max-height:100%;
-  width:auto;
-  height:auto;
-  object-fit:contain
-}
-.preview-stage>p {
-  color:var(--muted);
+  padding:8px 16px;
+  color:var(--preview-muted);
   font-size:12px;
-  max-width:70%;
-  text-align:center;
-  line-height:1.8
+  font-variant-numeric:tabular-nums
 }
-.preview-nav {
-  position:absolute;
-  top:calc(50% - 18px);
+.preview-control {
   display:grid;
   place-items:center;
   width:40px;
   height:40px;
-  padding:0 0 3px;
-  border:0;
+  padding:0;
+  border:1px solid rgb(255 255 255 / 24%);
   border-radius:50%;
-  background:var(--surface);
-  font-size:26px;
-  box-shadow:0 2px 8px #0001
+  background:color-mix(in srgb,#fff 14%,transparent);
+  backdrop-filter:blur(12px);
+  color:#fff
+}
+.preview-control:hover:not(:disabled) {
+  background:rgb(255 255 255 / 23%)
+}
+.preview-control:disabled {
+  opacity:.26
+}
+.preview-control svg {
+  width:18px;
+  fill:none;
+  stroke:currentColor;
+  stroke-width:1.8;
+  stroke-linecap:round;
+  stroke-linejoin:round
+}
+.preview-stage {
+  container-type:size;
+  display:grid;
+  place-items:center;
+  margin-inline:var(--preview-gutter);
+  min-height:0
+}
+.preview-stage>img {
+  /* Fit the image box itself so its corners, shadow and zoom follow the pixels. */
+  width:min(100cqw,calc(100cqh * var(--preview-ratio)));
+  height:auto;
+  object-fit:contain;
+  border-radius:14px;
+  box-shadow:0 6px 24px rgb(0 0 0 / 32%);
+  cursor:zoom-in;
+  user-select:none;
+  -webkit-user-drag:none
+}
+.preview-stage.is-zoomed {
+  overflow:hidden
+}
+.preview-stage.is-zoomed>img {
+  cursor:grab
+}
+.preview-stage.is-zoomed.is-panning>img {
+  cursor:grabbing
+}
+.preview-stage.is-zoomed ~ .preview-nav {
+  display:none
+}
+.preview-stage>p {
+  margin:0;
+  max-width:min(100%,42ch);
+  color:var(--preview-muted);
+  font-size:14px;
+  overflow-wrap:anywhere;
+  text-align:center;
+  line-height:1.6
+}
+@media(prefers-reduced-motion:no-preference) {
+  .preview-stage[aria-busy=true]>p {
+    animation:preview-loading 120ms ease-out 150ms backwards
+  }
+}
+@keyframes preview-loading {
+  from { opacity:0 }
+  to { opacity:1 }
+}
+.preview-nav {
+  position:absolute;
+  top:50%;
+  translate:0 -50%;
+  width:var(--preview-nav-size);
+  height:var(--preview-nav-size)
 }
 .preview-nav.previous {
-  left:9px
+  left:calc((var(--preview-gutter) - var(--preview-nav-size)) / 2)
 }
 .preview-nav.next {
-  right:9px
+  right:calc((var(--preview-gutter) - var(--preview-nav-size)) / 2)
 }
 .preview-footer {
   justify-content:space-between;
   gap:12px;
-  padding:16px
+  width:min(760px,calc(100% - 24px));
+  margin:8px auto 12px;
+  padding:7px 8px 7px 18px;
+  border:1px solid rgb(255 255 255 / 24%);
+  border-radius:26px;
+  background:color-mix(in srgb,#353535 76%,transparent);
+  backdrop-filter:blur(20px);
+  box-shadow:0 4px 16px rgb(0 0 0 / 20%)
 }
 .preview-info {
-  min-width:0
-}
-.preview-info h2 {
-  font-size:14px;
-  line-height:1.5;
-  margin:0;
+  display:flex;
+  flex-wrap:wrap;
+  align-items:baseline;
+  column-gap:10px;
+  min-width:0;
+  max-height:22dvh;
+  overflow:auto;
   overflow-wrap:anywhere
 }
+.preview-info h2 {
+  flex-basis:100%;
+  font-size:14px;
+  line-height:18px;
+  margin:0
+}
 .preview-info p {
-  font-size:10px;
-  color:var(--muted);
-  margin:5px 0 0
+  font-size:12px;
+  line-height:16px;
+  color:var(--preview-muted);
+  margin:2px 0 0
+}
+#previewFeedback:empty {
+  margin:0
+}
+#previewFeedback {
+  color:#ace3c4
+}
+#previewFeedback.is-error {
+  color:#ffb6bd
 }
 .preview-actions {
+  flex:none;
   gap:8px
+}
+.preview-actions .button {
+  min-height:36px;
+  padding:7px 14px
+}
+.preview-actions .danger {
+  background:transparent;
+  color:var(--preview-muted)
+}
+.preview-actions .danger:hover {
+  border-color:rgb(255 255 255 / 30%);
+  color:#fff
+}
+.preview-actions .danger.is-armed {
+  border-color:#ff939e;
+  background:#762731;
+  color:#fff
+}
+.help-menu[open] .help-popover,.empty-state-inner {
+  animation:material-enter var(--motion-enter) var(--ease-out)
 }
 .toast {
   position:fixed;
@@ -1127,14 +1223,6 @@ select:hover {
 @keyframes material-enter {
   from { opacity:0; transform:translateY(8px) }
   to { opacity:1; transform:translateY(0) }
-}
-@keyframes backdrop-enter {
-  from { opacity:0 }
-  to { opacity:1 }
-}
-@keyframes backdrop-leave {
-  from { opacity:1 }
-  to { opacity:0 }
 }
 @media (hover:hover) and (pointer:fine) and (prefers-reduced-motion:no-preference) {
   .preview-trigger:hover img.is-loaded,.board-card:hover img.is-loaded {
@@ -1281,21 +1369,11 @@ select:hover {
   .selection-status {
     display:none
   }
-  .preview-footer {
-    align-items:stretch;
-    flex-direction:column
-  }
-  .preview-actions {
-    justify-content:flex-end
-  }
   .tray-actions {
     gap:3px
   }
   .button {
     padding:7px 9px
-  }
-  .preview-stage {
-    height:53dvh
   }
   .brand-lockup h1 {
     font-size:14px
@@ -1379,23 +1457,31 @@ select:hover {
   position:absolute;
   inset:0;
 }
-#previewFeedback  {
-  color:var(--success);
-}
-#previewFeedback.is-error  {
-  color:var(--danger);
-}
-@media (max-width: 600px) {
+@media (width < 600px) {
+  .preview-dialog {
+    --preview-gutter:44px;
+    --preview-nav-size:36px
+  }
+  .preview-header {
+    padding-inline:12px
+  }
   .preview-footer {
-    align-items: stretch;
-    flex-direction: column;
-    gap: 12px;
+    align-items:stretch;
+    flex-direction:column;
+    gap:8px;
+    padding:10px 12px;
+    border-radius:20px
   }
   .preview-actions {
-    justify-content: flex-end;
+    justify-content:flex-end;
+    gap:4px
   }
-  .preview-stage {
-    height: 57dvh;
+  .preview-actions .button {
+    padding-inline:clamp(6px,2vw,12px);
+    white-space:normal
+  }
+  .preview-actions .preview-shortcut {
+    padding-inline:4px
   }
 }
 
@@ -1679,28 +1765,6 @@ select:hover {
 .toast {
   bottom:calc(var(--tray-height) + 30px)
 }
-/* Preview zoom and pan. */
-.preview-stage {
-  overflow:hidden
-}
-.preview-stage>img {
-  cursor:zoom-in;
-  user-select:none;
-  -webkit-user-drag:none
-}
-.preview-stage.is-zoomed>img {
-  cursor:grab
-}
-.preview-stage.is-zoomed.is-panning>img {
-  cursor:grabbing
-}
-.preview-stage.is-zoomed .preview-nav {
-  opacity:0;
-  pointer-events:none
-}
-.preview-header .eyebrow {
-  font-variant-numeric:tabular-nums
-}
 @media(prefers-color-scheme:dark) {
   .pin-expand {
     background:color-mix(in srgb,#1c1c1c 78%,transparent);
@@ -1755,8 +1819,11 @@ kbd {
   opacity:.45
 }
 .preview-shortcut {
-  background:var(--chip);
-  color:var(--ink)
+  background:transparent;
+  color:var(--preview-muted)
+}
+.preview-shortcut kbd {
+  border-color:rgb(255 255 255 / 14%)
 }
 .pin-shortcut {
   flex:none;

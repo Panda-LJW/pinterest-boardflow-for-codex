@@ -331,8 +331,7 @@ function updateCopyState(assetId) {
   for (const card of elements.content.querySelectorAll(".pin-card")) if (card.dataset.assetId === assetId) applyCopyState(card, assetId);
   if (state.previewAsset?.id === assetId) {
     elements.previewCopy.setAttribute("aria-busy", String(state.pendingCopies.has(assetId)));
-    if (state.pendingCopies.has(assetId)) elements.previewCopy.textContent = "复制中…";
-    else shortcutLabel(elements.previewCopy, state.copiedAssetId === assetId ? "已复制 ✓" : "复制路径");
+    shortcutLabel(elements.previewCopy, state.copiedAssetId === assetId ? "已复制 ✓" : "复制路径");
   }
 }
 // Writing an attribute, even with the same value, invalidates style for that card.
@@ -815,7 +814,6 @@ function updatePreviewControls() {
   elements.previewSelect.disabled = !state.selection || Boolean(state.selectionError);
   const position = state.assets.findIndex(asset => asset.id === state.previewAsset.id);
   elements.previousPreview.disabled = position <= 0;
-  elements.nextPreview.disabled = position < 0 || position >= state.assets.length - 1;
   elements.previewPosition.textContent = position >= 0 ? `${position + 1} / ${Math.max(state.total, state.assets.length)}` : "参考图预览";
   elements.nextPreview.disabled = position < 0 || (position >= state.assets.length - 1 && !state.nextCursor);
 }
@@ -1012,9 +1010,8 @@ async function trashPicks() {
 }
 async function openPreview(asset, direction = 0) {
   const wasOpen = elements.previewDialog.open;
+  if (state.previewClosing) nodeMotions.get(elements.previewDialog)?.cancel();
   state.previewCloseToken += 1; state.previewClosing = false;
-  elements.previewDialog.classList.remove("is-closing");
-  nodeMotions.get(elements.previewDialog)?.cancel();
   nodeMotions.get(elements.previewImage)?.cancel();
   if (state.trashArmedId !== asset.id) { clearTimeout(state.trashArmTimer); state.trashArmedId = null; }
   state.previewAsset = asset;
@@ -1029,11 +1026,12 @@ async function openPreview(asset, direction = 0) {
   document.querySelector("#previewFeedback").textContent = "";
   elements.previewTitle.textContent = displayTitle(asset) || `${asset.boardTitle} · 未命名 Pin`;
   elements.previewMeta.textContent = `${asset.boardTitle} · ${asset.extension.slice(1).toUpperCase()} · ${formatBytes(asset.size)}`;
+  elements.previewStage.setAttribute("aria-busy", "true");
   elements.previewMessage.textContent = "正在读取原图…"; elements.previewMessage.hidden = false;
   updatePreviewControls(); updateCopyState(asset.id);
   if (!wasOpen) {
     elements.previewDialog.showModal();
-    playMotion(elements.previewDialog, [{ opacity: 0, transform: "translateY(12px) scale(.98)" }, { opacity: 1, transform: "translateY(0) scale(1)" }], { duration: 220 });
+    playMotion(elements.previewDialog, [{ opacity: 0 }, { opacity: 1 }], { duration: 180 });
   }
   try {
     const blob = await api(`/api/previews/${asset.id}`, { expectBlob: true, timeoutMs: 30_000, signal: state.previewController.signal });
@@ -1041,23 +1039,36 @@ async function openPreview(asset, direction = 0) {
     const url = URL.createObjectURL(blob); state.previewUrl = url;
     elements.previewImage.onload = () => {
       if (generation !== state.previewGeneration) return;
-      elements.previewImage.hidden = false; elements.previewMessage.hidden = true;
-      playMotion(elements.previewImage, [{ opacity: 0, transform: `translateX(${direction * 12}px)` }, { opacity: 1, transform: "translateX(0)" }], { duration: 180 });
+      const image = elements.previewImage;
+      image.style.setProperty("--preview-ratio", String(image.naturalWidth / image.naturalHeight));
+      elements.previewStage.removeAttribute("aria-busy");
+      image.hidden = false; elements.previewMessage.hidden = true;
+      if (wasOpen) {
+        playMotion(image, [{ opacity: 0, translate: `${direction * 12}px 0` }, { opacity: 1, translate: "0 0" }], { duration: 180 });
+      } else {
+        playMotion(image, [{ opacity: 0, scale: .96 }, { opacity: 1, scale: 1 }], SPRING);
+      }
     };
     elements.previewImage.onerror = () => {
       if (generation !== state.previewGeneration) return;
+      elements.previewStage.removeAttribute("aria-busy");
       elements.previewImage.hidden = true; elements.previewMessage.textContent = "浏览器无法显示这张原图，你仍可加入参考或复制路径。";
     };
     elements.previewImage.src = url;
-  } catch (error) { if (generation === state.previewGeneration) elements.previewMessage.textContent = error.message || "原图暂时不可读"; }
+  } catch (error) {
+    if (generation !== state.previewGeneration) return;
+    elements.previewStage.removeAttribute("aria-busy");
+    elements.previewMessage.textContent = error.message || "原图暂时不可读";
+  }
 }
 async function navigatePreview(offset) {
+  const generation = state.previewGeneration;
   const index = state.assets.findIndex(asset => asset.id === state.previewAsset?.id);
-  if (index < 0) return;
+  if (index < 0 || state.previewClosing) return;
   // Reaching the end of what is loaded fetches the next page instead of stopping.
   if (!state.assets[index + offset] && offset > 0 && state.nextCursor && !state.pageLoading) await loadPage();
   const next = state.assets[index + offset];
-  if (next && elements.previewDialog.open) void openPreview(next, offset);
+  if (next && generation === state.previewGeneration && elements.previewDialog.open) void openPreview(next, offset);
 }
 // Double-click (or the Z key) zooms the original to its natural size around the
 // pointer; drag to pan while zoomed. Navigating or closing resets the view.
@@ -1079,6 +1090,7 @@ function toggleZoom(clientX, clientY) {
   const image = elements.previewImage;
   if (image.hidden || !image.naturalWidth) return;
   if (zoom.active) { resetZoom(); applyZoom(true); return; }
+  if (document.activeElement?.matches(".preview-nav")) elements.previewDialog.focus({ preventScroll: true });
   const fitScale = image.offsetWidth / image.naturalWidth;
   zoom.scale = Math.max(2, 1 / fitScale);
   const box = image.getBoundingClientRect();
@@ -1108,8 +1120,8 @@ async function dismissPreview() {
   state.previewClosing = true;
   const closeToken = ++state.previewCloseToken;
   state.previewGeneration += 1; state.previewController?.abort();
-  elements.previewDialog.classList.add("is-closing");
-  const animation = playMotion(elements.previewDialog, [{ opacity: 1, transform: "translateY(0) scale(1)" }, { opacity: 0, transform: "translateY(8px) scale(.98)" }], { duration: 130, easing: "cubic-bezier(.4,0,1,1)", fill: "forwards" });
+  const opacity = getComputedStyle(elements.previewDialog).opacity;
+  const animation = playMotion(elements.previewDialog, [{ opacity }, { opacity: 0 }], { duration: 120, easing: "ease-in", fill: "forwards" });
   if (animation) await animation.finished.catch(() => {});
   if (closeToken !== state.previewCloseToken) return;
   elements.previewDialog.close();
@@ -1302,8 +1314,8 @@ elements.previewDialog.addEventListener("keydown", event => {
   if ((event.key === "Delete" || event.key === "Backspace") && !event.repeat) { event.preventDefault(); void trashPreviewAsset(); }
 });
 elements.previewDialog.addEventListener("close", () => {
+  if (elements.previewDialog.open) return;
   state.previewClosing = false;
-  elements.previewDialog.classList.remove("is-closing");
   state.previewGeneration += 1; state.previewAsset = null;
   clearTimeout(state.trashArmTimer); state.trashArmedId = null;
   state.previewController?.abort(); state.previewController = null;
