@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BoardFlow 参考栏</title>
+  <link rel="stylesheet" href="sidepanel.css">
+  <script type="module" src="sidepanel.js"></script>
+</head>
+<body>
+  <header><label><input id="showDownloader" type="checkbox" role="switch" checked>显示 Pinterest 下载面板</label></header>
+  <main>
+    <iframe id="board" title="BoardFlow 素材看板" referrerpolicy="no-referrer"></iframe>
+    <section id="status" aria-live="polite">
+      <p id="reason">正在连接本机素材库…</p>
+      <div id="recovery" hidden>
+        <p>在 BoardFlow 仓库根目录运行</p>
+        <div class="command"><code>npm run install-connector</code><button id="copy" type="button">复制命令</button></div>
+        <button id="retry" type="button">重试</button>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>参考栏原图拖放测试</title>
+<style>
+  body { max-width: 42rem; margin: 3rem auto; padding: 0 1rem; font: 16px/1.6 system-ui; color: #24211e; }
+  #drop { display: block; width: 100%; margin: 1rem 0; padding: 2rem 1rem; border: 1px dashed #807972; border-radius: 12px; background: #faf8f6; font: inherit; }
+  output { display: block; white-space: pre-wrap; overflow-wrap: anywhere; }
+</style>
+<h1>参考栏原图拖放测试</h1>
+<label>选择本地原图作为对照 <input id="original" type="file" accept="image/*"></label>
+<button id="drop" type="button">从参考栏拖图到这里，或点击后粘贴</button>
+<output id="result" aria-live="polite"></output>
+<script>
+  const drop = document.querySelector("#drop");
+  const input = document.querySelector("#original");
+  const result = document.querySelector("#result");
+  let received;
+  let revision = 0;
+  async function digest(file) {
+    const hash = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
+    return [...new Uint8Array(hash)].map(byte => byte.toString(16).padStart(2, "0")).join("");
+  }
+  async function compare() {
+    const current = ++revision;
+    if (!received) return;
+    const original = input.files[0];
+    const [hash, expected] = await Promise.all([digest(received), original && digest(original)]);
+    if (current !== revision) return;
+    result.textContent = [received.name, received.type + " · " + received.size + " 字节", "SHA-256 " + hash,
+      original ? (hash === expected ? "与本地原图字节一致" : "与本地原图字节不同") : "选择本地原图可核对字节"].join("\n");
+  }
+  function readTransfer(transfer) {
+    received = transfer.files[0];
+    if (!received) {
+      ++revision;
+      result.textContent = "未收到文件。收到的数据类型：" + [...transfer.types].join(", ");
+    } else void compare();
+  }
+  input.addEventListener("change", compare);
+  drop.addEventListener("dragover", event => { event.preventDefault(); event.dataTransfer.dropEffect = "copy"; });
+  drop.addEventListener("drop", event => { event.preventDefault(); readTransfer(event.dataTransfer); });
+  drop.addEventListener("paste", event => { event.preventDefault(); readTransfer(event.clipboardData); });
+</script>
+</html>

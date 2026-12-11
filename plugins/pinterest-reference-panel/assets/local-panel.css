@@ -1976,3 +1976,22 @@ kbd {
   border-bottom:2.2px solid currentColor;
   transform:translateY(-2px) rotate(-45deg)
 }
+
+.sidepanel-hint { display: none; }
+[data-sidepanel-parent] .sidepanel-hint { display: list-item; }
+[data-sidepanel-parent] :is(.brand-lockup,.assistant-hint) { display: none; }
+[data-sidepanel-parent] .panel-chrome {
+  display: grid;
+  grid-template-columns: minmax(0,1fr) auto;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 12px;
+}
+[data-sidepanel-parent] .navigation-row { grid-area: 1 / 1; margin: 0; }
+[data-sidepanel-parent] .title-row { grid-area: 1 / 2; }
+[data-sidepanel-parent] .browse-tools { grid-column: 1 / -1; margin: 0; }
+[data-sidepanel-parent] .thumb-skeleton { pointer-events: none; }
+[data-sidepanel-parent] .preview-stage:not(.is-zoomed) > img { -webkit-user-drag: auto; }
+@media (max-width: 440px) {
+  [data-sidepanel-parent] .watcher-summary { display: none; }
+}

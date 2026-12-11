@@ -78,7 +78,13 @@ test("local panel is loopback-only, session protected, and copies only a resolve
 
     const rootResponse = await fetch(panel.url);
     assert.equal(rootResponse.headers.get("access-control-allow-origin"), null);
-    assert.match(rootResponse.headers.get("content-security-policy"), /frame-ancestors 'none'/);
+    const parent = "chrome-extension://oohnfleccdmfbggpnfdefgpbiabdhnke";
+    assert.equal(rootResponse.headers.get("content-security-policy").split("; ").find(part => part.startsWith("frame-ancestors")),
+      "frame-ancestors 'self' " + parent);
+    const embedded = await fetch(new URL("/?embed=sidepanel", panel.url));
+    assert.match(embedded.headers.get("set-cookie"), /HttpOnly; SameSite=None; Secure; Partitioned/);
+    assert.ok((await embedded.text()).includes(`data-sidepanel-parent="${parent}"`));
+    assert.ok(!session.html.includes("data-sidepanel-parent"));
 
     const badHostResponse = await requestWithHost(panel.url, "attacker.example");
     assert.equal(badHostResponse.statusCode, 421);
@@ -97,6 +103,20 @@ test("local panel is loopback-only, session protected, and copies only a resolve
     assert.equal(JSON.stringify(list).includes("sourcePath"), false);
     assert.equal(JSON.stringify(list).includes(inboxRoot), false);
     const assetId = list.page.assets[0].id;
+
+    assert.equal(list.page.assets[0].original, undefined);
+    const dragList = await (await api(panel.url, session, "/api/inbox?drag=1")).json();
+    const { original } = dragList.page.assets[0];
+    assert.equal(original.fileName, basename(sourcePath));
+    assert.equal(original.mime, "image/png");
+    assert.deepEqual(await (await api(panel.url, session, "/api/original-links/" + assetId)).json(), original);
+    assert.equal((await fetch(new URL("/api/original-links/" + assetId, panel.url))).status, 401);
+    const dragged = await fetch(new URL(original.url, panel.url));
+    assert.equal(dragged.status, 200);
+    assert.deepEqual(Buffer.from(await dragged.arrayBuffer()), fixture);
+    for (const path of [original.url.replace(assetId, "a".repeat(24)), original.url.replace(/\/[A-Za-z0-9_-]{43}\//, "/" + "b".repeat(43) + "/"), original.url + "x"]) {
+      assert.equal((await fetch(new URL(path, panel.url))).status, 404);
+    }
 
     if (process.platform === "darwin" || process.platform === "win32") {
       const thumbnailResponse = await api(panel.url, session, `/api/thumbnails/${assetId}`);

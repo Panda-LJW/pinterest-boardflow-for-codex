@@ -21,7 +21,7 @@ function node() {
   };
 }
 
-function createHarness(fetch, localStorage) {
+function createHarness(fetch, localStorage, sidepanelParent = "") {
   const nodes = new Map();
   const timers = new Map();
   let timerId = 0;
@@ -34,18 +34,18 @@ function createHarness(fetch, localStorage) {
     },
     clearTimeout(id) { timers.delete(id); },
     document: {
-      ...node(),
+      ...node(), documentElement: { dataset: { sidepanelParent } },
       querySelector(selector) {
         if (!nodes.has(selector)) nodes.set(selector, node());
         return nodes.get(selector);
       },
       createElement: node
     },
-    window: { addEventListener() {} }
+    window: { location: { origin: "http://127.0.0.1:4567" }, addEventListener() {} }
   };
   // Keep request, paging, refresh, and toast behavior intact; isolate layout work.
   runInNewContext(`${source}\nrenderContent = () => {}; updateChrome = () => {}; renderSelection = () => {}; updateSelectionStatus = () => {};
-    globalThis.panel = { api, loadPage, refreshNow, mutateSelection, copyAsset, copySelection, state };`, context);
+    globalThis.panel = { pinOriginal, writeOriginalDrag, api, loadPage, refreshNow, mutateSelection, copyAsset, copySelection, state };`, context);
   return { ...context.panel, nodes, timers, document: context.document, window: context.window };
 }
 
@@ -338,4 +338,31 @@ test("clicking image and path controls preserves the original preference across 
     { assetId: "a", format: "image" }, { assetId: "b", format: "image", original: true },
     { assetId: "b", format: "path" }, { revision: 3, format: "image", original: true }, { revision: 3, format: "path" }
   ]);
+});
+
+test("side-panel drags preserve the native image file, advertise the original URL and suppress the subsequent card click", () => {
+  const harness = createHarness(async () => {}, undefined, "chrome-extension://oohnfleccdmfbggpnfdefgpbiabdhnke");
+  const original = { url: "/originals/abc/key/sample.png", fileName: "sample.png", mime: "image/png" };
+  const trigger = node();
+  const image = harness.pinOriginal({ title: "Sample", original }, trigger);
+  assert.equal(image.src, original.url);
+  assert.equal(image.draggable, undefined, "leave the image's native file drag enabled");
+  const url = harness.window.location.origin + original.url;
+  Object.assign(image, { currentSrc: url, complete: true, naturalWidth: 1280 });
+  const types = new Map();
+  image.fire("dragstart", { target: image, dataTransfer: { setData: (key, value) => types.set(key, value) } });
+  assert.equal(types.get("text/uri-list"), url);
+  assert.equal(types.get("text/html"), '<img src="' + url + '">');
+  assert.equal(types.get("DownloadURL"), "image/png:sample.png:" + url);
+  let suppressed = 0;
+  const click = { detail: 1, stopImmediatePropagation: () => suppressed++ };
+  trigger.fire("click", click);
+  assert.equal(suppressed, 1);
+  trigger.fire("pointerdown");
+  trigger.fire("click", click);
+  assert.equal(suppressed, 1);
+  let cancelled = false;
+  image.currentSrc = "blob:thumbnail";
+  image.fire("dragstart", { target: image, preventDefault() { cancelled = true; } });
+  assert.equal(cancelled, true);
 });

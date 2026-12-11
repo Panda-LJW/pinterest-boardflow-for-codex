@@ -1,5 +1,9 @@
 let token = document.querySelector('meta[name="pinterest-panel-token"]')?.content ?? "";
 const referenceSessionId = document.querySelector('meta[name="pinterest-reference-session"]')?.content ?? "";
+const sidepanelParent = document.documentElement?.dataset.sidepanelParent;
+function notifySidepanel(status) {
+  if (sidepanelParent && window.parent !== window) window.parent.postMessage("boardflow:" + status, sidepanelParent);
+}
 const DEFAULT_API_TIMEOUT_MS = 8_000;
 const THUMBNAIL_TIMEOUT_MS = 20_000;
 const REFRESH_TIMEOUT_MS = 120_000;
@@ -113,7 +117,7 @@ async function refreshSession(failedToken) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), DEFAULT_API_TIMEOUT_MS);
     try {
-      const response = await fetch(`/?ref=${encodeURIComponent(referenceSessionId)}`, {
+      const response = await fetch(`/?ref=${encodeURIComponent(referenceSessionId)}${sidepanelParent ? "&embed=sidepanel" : ""}`, {
         credentials: "same-origin", cache: "no-store", signal: controller.signal
       });
       if (!response.ok) throw new Error("本地面板暂时无法重新连接");
@@ -356,6 +360,47 @@ function activatePin(asset) {
   if (state.deleteMode) { togglePick(asset); return; }
   if (canSelectReferences()) toggleReference(asset); else void openPreview(asset);
 }
+// Let Chromium start a native <img> drag. It supplies a file item containing
+// the image's encoded bytes; URL/HTML/DownloadURL alone only describe a link.
+function writeOriginalDrag(event, original) {
+  const image = event.target;
+  const url = original && new URL(original.url, window.location.origin).href;
+  if (!url || !image.complete || !image.naturalWidth || image.currentSrc !== url) {
+    event.preventDefault();
+    return;
+  }
+  const transfer = event.dataTransfer;
+  transfer.effectAllowed = "copy";
+  transfer.setData("text/uri-list", url);
+  transfer.setData("text/html", '<img src="' + url.replaceAll("&", "&amp;").replaceAll('"', "&quot;") + '">');
+  transfer.setData("DownloadURL", original.mime + ":" + original.fileName.replaceAll(":", "_") + ":" + url);
+}
+
+function pinOriginal(asset, trigger) {
+  const image = element("img", "");
+  image.alt = asset.title;
+  image.decoding = "async";
+  image.loading = "lazy";
+  let dragged = false;
+  trigger.addEventListener("pointerdown", () => { dragged = false; });
+  trigger.addEventListener("click", event => {
+    if (dragged && event.detail !== 0) event.stopImmediatePropagation();
+  }, true);
+  image.addEventListener("dragstart", event => {
+    dragged = true;
+    writeOriginalDrag(event, asset.original);
+  });
+  image.addEventListener("load", () => {
+    image.classList.add("is-loaded");
+    trigger.querySelector(".thumb-skeleton")?.remove();
+  });
+  image.addEventListener("error", () => {
+    trigger.closest(".thumb-frame")?.classList.add("has-error");
+    trigger.querySelector(".thumb-skeleton")?.remove();
+  });
+  image.src = asset.original.url;
+  return image;
+}
 function pinCard(asset) {
   const card = element("article", "pin-card");
   card.dataset.assetId = asset.id;
@@ -367,7 +412,9 @@ function pinCard(asset) {
     frame.style.setProperty("--thumb-ratio", `${asset.width} / ${asset.height}`);
   }
   const preview = button("preview-trigger", null, `加入参考：${asset.title}`, () => activatePin(asset));
-  preview.append(thumbnailImage(asset.id, asset.title), element("span", "thumb-skeleton"));
+  const image = sidepanelParent && asset.original ? pinOriginal(asset, preview) : thumbnailImage(asset.id, asset.title);
+  if (sidepanelParent && !asset.original) image.draggable = false;
+  preview.append(image, element("span", "thumb-skeleton"));
   const expand = button("pin-expand", null, `放大预览：${asset.title}`, () => void openPreview(asset));
   expand.title = "放大预览";
   expand.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7"/></svg>';
@@ -559,6 +606,7 @@ async function loadPage({ reset = false } = {}) {
   state.pageLoading = true; state.pageError = null; updateChrome();
   try {
     const params = new URLSearchParams({ limit: "30", sort: requestedSort });
+    if (sidepanelParent) params.set("drag", "1");
     if (requestedCursor) params.set("cursor", requestedCursor);
     if (requestedBoardId) params.set("boardId", requestedBoardId);
     if (requestedQuery && requestedTab === "pins") params.set("q", requestedQuery);
@@ -1043,9 +1091,20 @@ async function openPreview(asset, direction = 0) {
     playMotion(elements.previewDialog, [{ opacity: 0 }, { opacity: 1 }], { duration: 180 });
   }
   try {
-    const blob = await api(`/api/previews/${asset.id}`, { expectBlob: true, timeoutMs: 30_000, signal: state.previewController.signal });
-    if (generation !== state.previewGeneration || !elements.previewDialog.open) return;
-    const url = URL.createObjectURL(blob); state.previewUrl = url;
+    let url;
+    if (sidepanelParent) {
+      const original = asset.original ?? await api(`/api/original-links/${asset.id}`, { signal: state.previewController.signal });
+      if (generation !== state.previewGeneration || !elements.previewDialog.open) return;
+      elements.previewImage.ondragstart = event => {
+        if (zoom.active) event.preventDefault();
+        else writeOriginalDrag(event, original);
+      };
+      url = original.url;
+    } else {
+      const blob = await api(`/api/previews/${asset.id}`, { expectBlob: true, timeoutMs: 30_000, signal: state.previewController.signal });
+      if (generation !== state.previewGeneration || !elements.previewDialog.open) return;
+      url = URL.createObjectURL(blob); state.previewUrl = url;
+    }
     elements.previewImage.onload = () => {
       if (generation !== state.previewGeneration) return;
       const image = elements.previewImage;
@@ -1154,7 +1213,8 @@ async function pollStatus() {
     mergeSummary(result, false); state.offline = false; state.pollDelay = 2000; updateChrome();
     if ((!result.unchanged || state.pageError || knownVersion === null || state.version !== knownVersion) && !state.pageLoading) await loadPage({ reset: true });
     if (referenceSessionId) await loadSelection();
-  } catch { state.offline = true; state.pollDelay = Math.min(10_000, Math.max(2000, state.pollDelay * 2)); updateChrome(); }
+    if (!state.pageError && !state.selectionError) notifySidepanel("ready");
+  } catch { notifySidepanel("offline"); state.offline = true; state.pollDelay = Math.min(10_000, Math.max(2000, state.pollDelay * 2)); updateChrome(); }
   finally { state.polling = false; schedulePoll(); }
 }
 elements.refreshButton.addEventListener("click", () => void refreshNow());
@@ -1393,5 +1453,7 @@ if (!token) {
   updateChrome();
 } else {
   renderSelection();
-  void Promise.all([loadPage({ reset: true }), loadSelection()]).finally(() => schedulePoll());
+  void Promise.all([loadPage({ reset: true }), loadSelection()]).then(([loaded]) => {
+    notifySidepanel(loaded && !state.selectionError ? "ready" : "offline");
+  }).finally(() => schedulePoll());
 }

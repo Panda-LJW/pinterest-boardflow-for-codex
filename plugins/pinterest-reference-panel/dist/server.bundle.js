@@ -37591,11 +37591,11 @@ var ReferenceSessions = class {
 };
 
 // src/local-panel-server.ts
-import { randomBytes as randomBytes4 } from "node:crypto";
+import { createHmac, randomBytes as randomBytes4 } from "node:crypto";
 import { constants as constants3, existsSync as existsSync3 } from "node:fs";
 import { open as open3, readFile as readFile3 } from "node:fs/promises";
 import { createServer } from "node:http";
-import { dirname as dirname4, join as join5 } from "node:path";
+import { basename as basename3, dirname as dirname4, join as join5 } from "node:path";
 import { spawn as spawn2 } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -37847,7 +37847,15 @@ async function writeImageToClipboard(value) {
 }
 
 // src/local-panel-server.ts
+import { pipeline } from "node:stream/promises";
+
+// src/extension.ts
+var EXTENSION_ORIGIN = "chrome-extension://oohnfleccdmfbggpnfdefgpbiabdhnke";
+
+// src/local-panel-server.ts
 var LOOPBACK_HOST = "127.0.0.1";
+var FRAME_ANCESTORS = `frame-ancestors 'self' ${EXTENSION_ORIGIN}`;
+var IMAGE_TYPES2 = { ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp", ".avif": "image/avif", ".gif": "image/gif" };
 var MAX_JSON_BYTES = 2048;
 var MAX_TRASH_BATCH = 100;
 var CLOSE_GRACE_MS = 500;
@@ -37861,6 +37869,7 @@ var HttpError = class extends Error {
 function commonHeaders() {
   return {
     "Cache-Control": "no-store",
+    "Content-Security-Policy": FRAME_ANCESTORS,
     "Cross-Origin-Opener-Policy": "same-origin",
     "Cross-Origin-Resource-Policy": "same-origin",
     "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=()",
@@ -38045,6 +38054,37 @@ async function startLocalPanelServer(options) {
   let origin = "";
   let expectedHost = "";
   let cookieName = "";
+  const dragSecret = randomBytes4(32);
+  function originalLink(asset) {
+    const fileName = basename3(asset.sourcePath);
+    const key = createHmac("sha256", dragSecret).update(asset.id + ":" + asset.signature).digest("base64url");
+    return { url: `/originals/${asset.id}/${key}/${encodeURIComponent(fileName)}`, fileName, mime: IMAGE_TYPES2[asset.extension] };
+  }
+  async function sendOriginal(response, id, signedPath) {
+    const asset = await options.inbox.resolveAsset(id);
+    if (!asset || signedPath && originalLink(asset).url !== signedPath) throw new HttpError(404, "\u539F\u56FE\u5DF2\u4E0D\u53EF\u7528");
+    const file2 = await open3(asset.sourcePath, constants3.O_RDONLY | constants3.O_NOFOLLOW);
+    try {
+      const info = await file2.stat();
+      if (!info.isFile()) throw new HttpError(404, "\u539F\u56FE\u4E0D\u53EF\u7528");
+      if (!signedPath && info.size > 64 * 1024 * 1024) throw new HttpError(413, "\u539F\u56FE\u8D85\u8FC7 64 MB\uFF0C\u8BF7\u590D\u5236\u8DEF\u5F84\u540E\u67E5\u770B");
+      const current = await options.inbox.resolveAsset(id);
+      if (!current || current.sourcePath !== asset.sourcePath || signedPath && (current.signature !== asset.signature || info.size !== asset.size || info.mtime.toISOString() !== asset.updatedAt)) {
+        throw new HttpError(409, "\u539F\u56FE\u5DF2\u53D8\u5316\uFF0C\u8BF7\u5237\u65B0\u540E\u91CD\u8BD5");
+      }
+      const mime = IMAGE_TYPES2[asset.extension];
+      if (!mime) throw new HttpError(415, "\u6682\u4E0D\u652F\u6301\u6B64\u683C\u5F0F");
+      response.writeHead(200, {
+        ...commonHeaders(),
+        "Content-Type": mime,
+        "Content-Length": info.size,
+        ...signedPath ? { "Cross-Origin-Resource-Policy": "cross-origin" } : {}
+      });
+      await pipeline(file2.createReadStream(), response);
+    } finally {
+      await file2.close();
+    }
+  }
   const httpServer = createServer((request2, response) => {
     void (async () => {
       assertLoopbackRequest(request2, expectedHost);
@@ -38053,12 +38093,13 @@ async function startLocalPanelServer(options) {
       if (method === "GET" && requestUrl.pathname === "/") {
         const referenceSessionId2 = requestUrl.searchParams.get("ref") ?? "";
         if (referenceSessionId2 && !REFERENCE_SESSION_PATTERN.test(referenceSessionId2)) throw new HttpError(400, "\u53C2\u8003\u4F1A\u8BDD\u5730\u5740\u65E0\u6548");
-        const html = htmlTemplate.replace("__PINTEREST_PANEL_TOKEN__", csrfToken).replace("__PINTEREST_REFERENCE_SESSION__", referenceSessionId2);
+        const embedded = requestUrl.searchParams.get("embed") === "sidepanel";
+        const html = htmlTemplate.replace("__SIDEPANEL_ATTRIBUTE__", embedded ? ` data-sidepanel-parent="${EXTENSION_ORIGIN}"` : "").replace("__PINTEREST_PANEL_TOKEN__", csrfToken).replace("__PINTEREST_REFERENCE_SESSION__", referenceSessionId2);
         response.writeHead(200, {
           ...commonHeaders(),
-          "Content-Security-Policy": "default-src 'self'; img-src 'self' blob: data:; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+          "Content-Security-Policy": `default-src 'self'; img-src 'self' blob: data:; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; ${FRAME_ANCESTORS}; form-action 'none'`,
           "Content-Type": "text/html; charset=utf-8",
-          "Set-Cookie": `${cookieName}=${sessionId}; HttpOnly; SameSite=Strict; Path=/`
+          "Set-Cookie": `${cookieName}=${sessionId}; HttpOnly; ${embedded ? "SameSite=None; Secure; Partitioned" : "SameSite=Strict"}; Path=/`
         });
         response.end(html);
         return;
@@ -38078,6 +38119,8 @@ async function startLocalPanelServer(options) {
         response.end();
         return;
       }
+      const original = method === "GET" && requestUrl.pathname.match(/^\/originals\/([a-f0-9]{24})\/[A-Za-z0-9_-]{43}\/[^/]+$/);
+      if (original) return sendOriginal(response, original[1], requestUrl.pathname);
       if (!requestUrl.pathname.startsWith("/api/")) throw new HttpError(404, "\u9875\u9762\u4E0D\u5B58\u5728");
       assertApiSession(request2, sessionId, csrfToken, cookieName);
       const referenceSessionId = () => {
@@ -38115,7 +38158,13 @@ async function startLocalPanelServer(options) {
           query,
           sort
         });
-        sendJson(response, 200, { page });
+        if (requestUrl.searchParams.get("drag") === "1") {
+          const assets = page.assets.map((asset) => {
+            const indexed = options.inbox.getAsset(asset.id);
+            return indexed ? { ...asset, original: originalLink(indexed) } : asset;
+          });
+          sendJson(response, 200, { page: { ...page, assets } });
+        } else sendJson(response, 200, { page });
         return;
       }
       const thumbnailMatch = method === "GET" ? requestUrl.pathname.match(/^\/api\/thumbnails\/([a-f0-9]{24})$/) : null;
@@ -38127,25 +38176,12 @@ async function startLocalPanelServer(options) {
         return;
       }
       const previewMatch = method === "GET" ? requestUrl.pathname.match(/^\/api\/previews\/([a-f0-9]{24})$/) : null;
-      if (previewMatch) {
-        const asset = await options.inbox.resolveAsset(previewMatch[1] ?? "");
-        if (!asset) throw new HttpError(404, "\u539F\u56FE\u5DF2\u4E0D\u5728\u7D20\u6750\u5E93\u4E2D\uFF0C\u8BF7\u5237\u65B0\u540E\u91CD\u8BD5");
-        const file2 = await open3(asset.sourcePath, constants3.O_RDONLY | constants3.O_NOFOLLOW);
-        try {
-          const info = await file2.stat();
-          if (!info.isFile()) throw new HttpError(404, "\u539F\u56FE\u4E0D\u53EF\u7528");
-          if (info.size > 64 * 1024 * 1024) throw new HttpError(413, "\u539F\u56FE\u8D85\u8FC7 64 MB\uFF0C\u8BF7\u590D\u5236\u8DEF\u5F84\u540E\u4EA4\u7ED9 AI \u52A9\u624B\u67E5\u770B");
-          const current = await options.inbox.resolveAsset(asset.id);
-          if (!current || current.sourcePath !== asset.sourcePath) throw new HttpError(409, "\u539F\u56FE\u4F4D\u7F6E\u5DF2\u53D8\u5316\uFF0C\u8BF7\u5237\u65B0\u540E\u91CD\u8BD5");
-          const types = { ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp", ".avif": "image/avif", ".gif": "image/gif" };
-          const contentType = types[asset.extension];
-          if (!contentType) throw new HttpError(415, "\u6682\u4E0D\u652F\u6301\u9884\u89C8\u6B64\u683C\u5F0F");
-          const bytes = await file2.readFile();
-          response.writeHead(200, { ...commonHeaders(), "Content-Type": contentType, "Content-Length": bytes.length });
-          response.end(bytes);
-        } finally {
-          await file2.close();
-        }
+      if (previewMatch) return sendOriginal(response, previewMatch[1]);
+      const linkMatch = method === "GET" && requestUrl.pathname.match(/^\/api\/original-links\/([a-f0-9]{24})$/);
+      if (linkMatch) {
+        const asset = options.inbox.getAsset(linkMatch[1]);
+        if (!asset) throw new HttpError(404, "\u539F\u56FE\u5DF2\u4E0D\u5728\u7D20\u6750\u5E93\u4E2D");
+        sendJson(response, 200, originalLink(asset));
         return;
       }
       if (method === "POST") assertSameOriginMutation(request2, origin);
@@ -38160,12 +38196,12 @@ async function startLocalPanelServer(options) {
         return;
       }
       if (method === "POST" && requestUrl.pathname === "/api/references/clipboard") {
-        const { target, format, original } = parseCopyRequest(await readJson(request2), "revision");
+        const { target, format, original: original2 } = parseCopyRequest(await readJson(request2), "revision");
         if (typeof target !== "number" || !Number.isInteger(target)) throw new HttpError(400, "\u590D\u5236\u8BF7\u6C42\u9700\u8981\u53C2\u8003\u7BEE\u7248\u672C\u53F7");
         const selected = await references.resolve(referenceSessionId(), target);
         const files = selected.files.map((file2) => file2.path);
         if (format === "image") {
-          sendJson(response, 200, await copyImages(files, original));
+          sendJson(response, 200, await copyImages(files, original2));
         } else {
           await writePath(files.join(process.platform === "win32" ? "\r\n" : "\n"));
           sendJson(response, 200, { status: "copied", count: files.length });
@@ -38182,12 +38218,12 @@ async function startLocalPanelServer(options) {
         return;
       }
       if (method === "POST" && requestUrl.pathname === "/api/clipboard") {
-        const { target, format, original } = parseCopyRequest(await readJson(request2), "assetId");
+        const { target, format, original: original2 } = parseCopyRequest(await readJson(request2), "assetId");
         const assetId = parseAssetId(target);
         const asset = await options.inbox.resolveAsset(assetId);
         if (!asset) throw new HttpError(404, "\u7D20\u6750\u5DF2\u4E0D\u5728 Inbox \u4E2D\uFF0C\u8BF7\u5237\u65B0\u540E\u91CD\u8BD5");
         if (format === "image") {
-          sendJson(response, 200, await copyImages([asset.sourcePath], original));
+          sendJson(response, 200, await copyImages([asset.sourcePath], original2));
           return;
         }
         await writePath(asset.sourcePath);
@@ -38345,7 +38381,7 @@ var PanelDaemonClient = class {
       let spawnError;
       let exitCode = null;
       try {
-        const child = spawn3(process.execPath, [fileURLToPath2(import.meta.url), "--panel-daemon"], {
+        const child = spawn3(process.execPath, [fileURLToPath2(new URL("./server.bundle.js", import.meta.url)), "--panel-daemon"], {
           // windowsHide: without it a detached service opens a console window on Windows.
           detached: true,
           stdio: ["ignore", log, log],

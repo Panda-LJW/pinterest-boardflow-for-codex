@@ -6,9 +6,9 @@
 - Codex：写代码、改文件、调试、跑测试。执行中的常规技术问题自行处理，不逐步汇报。
 
 ## 项目速览
-- `extensions/pinterest-inbox-downloader/`：Chrome 下载器（MV3），在 Pinterest 页面右上角显示面板。
-- `plugins/pinterest-reference-panel/`：Codex / Claude Code 插件。`src/` 为 MCP 服务与后台服务（TypeScript，esbuild 打包到 `dist/server.bundle.js`，该文件要随代码一起提交）；`assets/local-panel.{html,css,js}` 是本地瀑布流看板页面。
-- 测试：仓库根目录 `npm test`（会先构建插件）。改了 `src/` 后必须重新构建，`dist/server.bundle.js` 要与源码一致。
+- `extensions/pinterest-inbox-downloader/`：Chrome 下载器（MV3），在 Pinterest 页面右上角显示面板；`sidepanel.{html,js,css}` 在网页旁打开本机素材库。
+- `plugins/pinterest-reference-panel/`：Codex / Claude Code 插件。`src/` 为 MCP 服务与后台服务（TypeScript，esbuild 打包到 `dist/server.bundle.js`）；`assets/local-panel.{html,css,js}` 是本地瀑布流看板页面。`src/connector.ts` 提供 Chrome Native Messaging 宿主与用户级安装/卸载命令，复用同一个后台服务。
+- 测试：仓库根目录 `npm test`（会先构建插件）。改了 `src/` 后必须重新构建，`dist/server.bundle.js` 和 `dist/connector.bundle.js` 均随源码提交。
 - 平台：macOS 与 Windows 10/11 都要支持（Windows 能力在 `src/platform.ts`）。CI 在 Ubuntu / macOS / Windows 上跑。
 - Codex 本地按插件版本号缓存；需要 Codex 用上新代码时，更新 `.codex-plugin/plugin.json` 的 `version` 构建标记。
 

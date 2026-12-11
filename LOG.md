@@ -380,3 +380,13 @@
 - 待 Claude 用工作区新版后台验收系统剪贴板与 Chrome 对话框粘贴、窄窗按钮和动效。Windows 原生用例待 Windows 环境运行。
 - 回滚时按本节文件范围还原此次修改，移除新增的 image-clipboard 源码和测试，恢复原构建标记后重建 bundle。保留此前的工作区改动。
 - HASH `c82c0530ae2c`
+
+## 2026-12-11 Chrome 参考栏与本机连接器
+
+- 目标：从网页旁打开本机素材库，在 AI 终端退出后继续挑图、复制和拖图。
+- 改动：扩展的 manifest、background、sidepanel 页面及测试；插件的 connector、panel-daemon、local-panel-server、看板资源及测试；两个 dist bundle、构建命令、Codex 构建标记、CI、两份 README 和 AGENTS.md。
+- 实现：扩展 0.6.0 使用固定 ID `oohnfleccdmfbggpnfdefgpbiabdhnke`。用 Web Locks 串行创建浏览器参考篮，Chrome 本地存储保存编号。连接器只接受 open/status，经已有控制通道启动或复用独立后台。工具栏、快捷键打开侧栏，下载面板显隐通过本地偏好同步。
+- 原图：侧栏卡片按需加载原图。拖动原生图片保留文件内容，同时写入 URL、HTML 和 DownloadURL。签名绑定已索引文件的版本，链接无法授权其他 API。iframe 完成带 Cookie 和令牌的读取后才显示，后台断开会自动重连一次。
+- 验证：TypeScript 检查及双 bundle 构建通过。扩展 44/44 通过。插件 71 项通过、5 项跳过、15 项失败，涉及沙箱禁止的 Unix socket、loopback 监听及 macOS 系统剪贴板。临时安装/卸载、宿主消息拆包、参考篮复用与重连模拟通过。真实临时 macOS 启动脚本已返回带长度前缀的 status 回复。内存传输验证原图响应与 243,795 字节源文件逐字节一致。真实 Chrome 安装目录和 Windows 注册表均未写入。
+- 待验收：沙箱外跑根目录 `npm test`。用侧栏打开、关闭 AI 后复查素材和参考篮，在 `extensions/pinterest-inbox-downloader/tests/drop.html` 比对原图 SHA-256，再测试网页对话框粘贴。Windows 安装和实际界面动效待真机核对。
+- 回滚：若已安装连接器，先运行其 `--uninstall`。将本轮源文件、资源、文档和两个 bundle 恢复到第一期提交 `c5c74a7` 对应版本，移除本轮新增文件后重新加载扩展。

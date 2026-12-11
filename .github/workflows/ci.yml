@@ -35,4 +35,4 @@ jobs:
 
       - name: Verify committed runtime bundle is current
         if: matrix.os == 'ubuntu-latest'
-        run: git diff --exit-code -- plugins/pinterest-reference-panel/dist/server.bundle.js
+        run: git diff --exit-code -- plugins/pinterest-reference-panel/dist/

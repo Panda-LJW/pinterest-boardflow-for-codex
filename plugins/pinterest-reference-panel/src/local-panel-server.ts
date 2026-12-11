@@ -1,16 +1,20 @@
-import { randomBytes } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import { writeWindowsClipboard } from "./platform.js";
 import { constants, existsSync } from "node:fs";
 import { open, readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { copyClipboardImages, UnsupportedImageClipboard, type ClipboardWriter } from "./image-clipboard.js";
-import { InboxService } from "./inbox.js";
+import { pipeline } from "node:stream/promises";
+import { EXTENSION_ORIGIN } from "./extension.js";
+import { InboxService, type InboxAsset } from "./inbox.js";
 import { ReferenceError, ReferenceSessions, REFERENCE_SESSION_PATTERN } from "./references.js";
 
 const LOOPBACK_HOST = "127.0.0.1";
+const FRAME_ANCESTORS = `frame-ancestors 'self' ${EXTENSION_ORIGIN}`;
+const IMAGE_TYPES: Record<string, string> = { ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp", ".avif": "image/avif", ".gif": "image/gif" };
 const MAX_JSON_BYTES = 2_048;
 const MAX_TRASH_BATCH = 100;
 const CLOSE_GRACE_MS = 500;
@@ -40,6 +44,7 @@ class HttpError extends Error {
 function commonHeaders() {
   return {
     "Cache-Control": "no-store",
+    "Content-Security-Policy": FRAME_ANCESTORS,
     "Cross-Origin-Opener-Policy": "same-origin",
     "Cross-Origin-Resource-Policy": "same-origin",
     "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=()",
@@ -241,6 +246,36 @@ export async function startLocalPanelServer(options: LocalPanelServerOptions): P
   let expectedHost = "";
   let cookieName = "";
 
+  // One read-only URL authorizes exactly one indexed file version. The panel cookie
+  // and API token never leave the iframe. Restarting the service invalidates all links.
+  const dragSecret = randomBytes(32);
+  function originalLink(asset: InboxAsset) {
+    const fileName = basename(asset.sourcePath);
+    const key = createHmac("sha256", dragSecret).update(asset.id + ":" + asset.signature).digest("base64url");
+    return { url: `/originals/${asset.id}/${key}/${encodeURIComponent(fileName)}`, fileName, mime: IMAGE_TYPES[asset.extension] };
+  }
+
+  async function sendOriginal(response: ServerResponse, id: string, signedPath?: string) {
+    const asset = await options.inbox.resolveAsset(id);
+    if (!asset || (signedPath && originalLink(asset).url !== signedPath)) throw new HttpError(404, "原图已不可用");
+    const file = await open(asset.sourcePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      const info = await file.stat();
+      if (!info.isFile()) throw new HttpError(404, "原图不可用");
+      if (!signedPath && info.size > 64 * 1024 * 1024) throw new HttpError(413, "原图超过 64 MB，请复制路径后查看");
+      const current = await options.inbox.resolveAsset(id);
+      if (!current || current.sourcePath !== asset.sourcePath || (signedPath &&
+        (current.signature !== asset.signature || info.size !== asset.size || info.mtime.toISOString() !== asset.updatedAt))) {
+        throw new HttpError(409, "原图已变化，请刷新后重试");
+      }
+      const mime = IMAGE_TYPES[asset.extension];
+      if (!mime) throw new HttpError(415, "暂不支持此格式");
+      response.writeHead(200, { ...commonHeaders(), "Content-Type": mime, "Content-Length": info.size,
+        ...(signedPath ? { "Cross-Origin-Resource-Policy": "cross-origin" } : {}) });
+      await pipeline(file.createReadStream(), response);
+    } finally { await file.close(); }
+  }
+
   const httpServer = createServer((request, response) => {
     void (async () => {
       assertLoopbackRequest(request, expectedHost);
@@ -250,13 +285,15 @@ export async function startLocalPanelServer(options: LocalPanelServerOptions): P
       if (method === "GET" && requestUrl.pathname === "/") {
         const referenceSessionId = requestUrl.searchParams.get("ref") ?? "";
         if (referenceSessionId && !REFERENCE_SESSION_PATTERN.test(referenceSessionId)) throw new HttpError(400, "参考会话地址无效");
-        const html = htmlTemplate.replace("__PINTEREST_PANEL_TOKEN__", csrfToken)
+        const embedded = requestUrl.searchParams.get("embed") === "sidepanel";
+        const html = htmlTemplate.replace("__SIDEPANEL_ATTRIBUTE__", embedded ? ` data-sidepanel-parent="${EXTENSION_ORIGIN}"` : "")
+          .replace("__PINTEREST_PANEL_TOKEN__", csrfToken)
           .replace("__PINTEREST_REFERENCE_SESSION__", referenceSessionId);
         response.writeHead(200, {
           ...commonHeaders(),
-          "Content-Security-Policy": "default-src 'self'; img-src 'self' blob: data:; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+          "Content-Security-Policy": `default-src 'self'; img-src 'self' blob: data:; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; ${FRAME_ANCESTORS}; form-action 'none'`,
           "Content-Type": "text/html; charset=utf-8",
-          "Set-Cookie": `${cookieName}=${sessionId}; HttpOnly; SameSite=Strict; Path=/`
+          "Set-Cookie": `${cookieName}=${sessionId}; HttpOnly; ${embedded ? "SameSite=None; Secure; Partitioned" : "SameSite=Strict"}; Path=/`
         });
         response.end(html);
         return;
@@ -277,6 +314,8 @@ export async function startLocalPanelServer(options: LocalPanelServerOptions): P
         return;
       }
 
+      const original = method === "GET" && requestUrl.pathname.match(/^\/originals\/([a-f0-9]{24})\/[A-Za-z0-9_-]{43}\/[^/]+$/);
+      if (original) return sendOriginal(response, original[1]!, requestUrl.pathname);
       if (!requestUrl.pathname.startsWith("/api/")) throw new HttpError(404, "页面不存在");
       assertApiSession(request, sessionId, csrfToken, cookieName);
 
@@ -316,7 +355,13 @@ export async function startLocalPanelServer(options: LocalPanelServerOptions): P
           ...(boardIdRaw ? { boardId: boardIdRaw } : {}),
           query, sort
         });
-        sendJson(response, 200, { page });
+        if (requestUrl.searchParams.get("drag") === "1") {
+          const assets = page.assets.map(asset => {
+            const indexed = options.inbox.getAsset(asset.id);
+            return indexed ? { ...asset, original: originalLink(indexed) } : asset;
+          });
+          sendJson(response, 200, { page: { ...page, assets } });
+        } else sendJson(response, 200, { page });
         return;
       }
       const thumbnailMatch = method === "GET" ? requestUrl.pathname.match(/^\/api\/thumbnails\/([a-f0-9]{24})$/) : null;
@@ -329,23 +374,13 @@ export async function startLocalPanelServer(options: LocalPanelServerOptions): P
       }
 
       const previewMatch = method === "GET" ? requestUrl.pathname.match(/^\/api\/previews\/([a-f0-9]{24})$/) : null;
-      if (previewMatch) {
-        const asset = await options.inbox.resolveAsset(previewMatch[1] ?? "");
-        if (!asset) throw new HttpError(404, "原图已不在素材库中，请刷新后重试");
-        const file = await open(asset.sourcePath, constants.O_RDONLY | constants.O_NOFOLLOW);
-        try {
-          const info = await file.stat();
-          if (!info.isFile()) throw new HttpError(404, "原图不可用");
-          if (info.size > 64 * 1024 * 1024) throw new HttpError(413, "原图超过 64 MB，请复制路径后交给 AI 助手查看");
-          const current = await options.inbox.resolveAsset(asset.id);
-          if (!current || current.sourcePath !== asset.sourcePath) throw new HttpError(409, "原图位置已变化，请刷新后重试");
-          const types: Record<string, string> = { ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp", ".avif": "image/avif", ".gif": "image/gif" };
-          const contentType = types[asset.extension];
-          if (!contentType) throw new HttpError(415, "暂不支持预览此格式");
-          const bytes = await file.readFile();
-          response.writeHead(200, { ...commonHeaders(), "Content-Type": contentType, "Content-Length": bytes.length });
-          response.end(bytes);
-        } finally { await file.close(); }
+      if (previewMatch) return sendOriginal(response, previewMatch[1]!);
+      // Tray entries can outlive the currently loaded page of pins.
+      const linkMatch = method === "GET" && requestUrl.pathname.match(/^\/api\/original-links\/([a-f0-9]{24})$/);
+      if (linkMatch) {
+        const asset = options.inbox.getAsset(linkMatch[1]!);
+        if (!asset) throw new HttpError(404, "原图已不在素材库中");
+        sendJson(response, 200, originalLink(asset));
         return;
       }
 
