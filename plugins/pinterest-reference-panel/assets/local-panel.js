@@ -360,8 +360,14 @@ function activatePin(asset) {
   if (state.deleteMode) { togglePick(asset); return; }
   if (canSelectReferences()) toggleReference(asset); else void openPreview(asset);
 }
-// Let Chromium start a native <img> drag. It supplies a file item containing
-// the image's encoded bytes; URL/HTML/DownloadURL alone only describe a link.
+// Chromium exposes format names, but protects their values until drop. The
+// opaque drag ID lets the extension look up the matching original during hover.
+let stagedDrag;
+function stageOriginalDrag(original) {
+  const asset = { url: new URL(original.url, window.location.origin).href, name: original.fileName, type: original.mime };
+  stagedDrag = { kind: "boardflow:drag", id: crypto.randomUUID(), asset };
+  window.parent.postMessage(stagedDrag, sidepanelParent);
+}
 function writeOriginalDrag(event, original) {
   const image = event.target;
   const url = original && new URL(original.url, window.location.origin).href;
@@ -374,6 +380,11 @@ function writeOriginalDrag(event, original) {
   transfer.setData("text/uri-list", url);
   transfer.setData("text/html", '<img src="' + url.replaceAll("&", "&amp;").replaceAll('"', "&quot;") + '">');
   transfer.setData("DownloadURL", original.mime + ":" + original.fileName.replaceAll(":", "_") + ":" + url);
+  if (stagedDrag?.asset.url !== url) stageOriginalDrag(original);
+  const { id, asset } = stagedDrag;
+  stagedDrag = null;
+  transfer.setData("application/x-boardflow-asset", JSON.stringify(asset));
+  transfer.setData("application/x-boardflow-drag-" + id, id);
 }
 
 function pinOriginal(asset, trigger) {
@@ -382,6 +393,7 @@ function pinOriginal(asset, trigger) {
   image.decoding = "async";
   image.loading = "lazy";
   let dragged = false;
+  image.addEventListener("pointerdown", event => { if (event.button === 0) stageOriginalDrag(asset.original); });
   trigger.addEventListener("pointerdown", () => { dragged = false; });
   trigger.addEventListener("click", event => {
     if (dragged && event.detail !== 0) event.stopImmediatePropagation();
@@ -1095,6 +1107,7 @@ async function openPreview(asset, direction = 0) {
     if (sidepanelParent) {
       const original = asset.original ?? await api(`/api/original-links/${asset.id}`, { signal: state.previewController.signal });
       if (generation !== state.previewGeneration || !elements.previewDialog.open) return;
+      elements.previewImage.onpointerdown = event => { if (!zoom.active && event.button === 0) stageOriginalDrag(original); };
       elements.previewImage.ondragstart = event => {
         if (zoom.active) event.preventDefault();
         else writeOriginalDrag(event, original);

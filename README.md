@@ -131,9 +131,9 @@ codex plugin add pinterest-reference-panel@personal
 npm run install-connector
 ```
 
-点击工具栏的 BoardFlow 图标，或按 **Alt+Shift+B**（Mac 为 **Option+Shift+B**）。可从卡片或大图预览拖出原图到网页上传区，也可点“复制”后粘贴。大图放大时拖动用于平移，双击还原后即可拖出。右键图标或使用参考栏顶部开关，可以隐藏或显示 Pinterest 下载面板。
+点击工具栏的 BoardFlow 图标，或按 **Alt+Shift+B**（Mac 为 **Option+Shift+B**）。首次拖图前点“允许拖图到网页”并授权，再将卡片或大图预览拖到网页上传区，也可点“复制”后粘贴。大图放大时拖动用于平移，双击还原后即可拖出。右键图标或使用参考栏顶部开关，可以隐藏或显示 Pinterest 下载面板。
 
-- **提示找不到连接器**：确认加载的是 0.6.0 扩展，固定 ID 为 `oohnfleccdmfbggpnfdefgpbiabdhnke`。运行上面的命令，再点“重试”。移动仓库或更换 Node 安装路径后，重新运行同一命令。
+- **提示找不到连接器**：确认加载的是 0.6.1 扩展，固定 ID 为 `oohnfleccdmfbggpnfdefgpbiabdhnke`。运行上面的命令，再点“重试”。移动仓库或更换 Node 安装路径后，重新运行同一命令。
 - **更新后仍是旧界面**：在 `chrome://extensions` 点“重新加载”，再刷新已打开的 Pinterest 页面。若旧版后台仍在运行，重新登录系统后先打开参考栏。
 - **卸载连接器**：在仓库根目录运行 `node plugins/pinterest-reference-panel/dist/connector.bundle.js --uninstall`。
 - 若 AI 插件自定义了素材库或状态目录，安装时在终端设置相同的 `PINTEREST_*` 配置，目录使用绝对路径。

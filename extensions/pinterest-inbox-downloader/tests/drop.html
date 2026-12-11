@@ -1,22 +1,30 @@
 <!doctype html>
 <html lang="zh-CN">
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <title>参考栏原图拖放测试</title>
 <style>
   body { max-width: 42rem; margin: 3rem auto; padding: 0 1rem; font: 16px/1.6 system-ui; color: #24211e; }
-  #drop { display: block; width: 100%; margin: 1rem 0; padding: 2rem 1rem; border: 1px dashed #807972; border-radius: 12px; background: #faf8f6; font: inherit; }
+  #drop { display: grid; gap: .6rem; margin: 1rem 0; padding: 2rem 1rem; border: 1px dashed #807972; border-radius: 12px; }
+  #drop.over { background: #f4ebe9; border-color: #a92942; }
+  textarea { font: inherit; }
   output { display: block; white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>
 <h1>参考栏原图拖放测试</h1>
-<label>选择本地原图作为对照 <input id="original" type="file" accept="image/*"></label>
-<button id="drop" type="button">从参考栏拖图到这里，或点击后粘贴</button>
+<label>本地对照原图 <input id="original" type="file" accept="image/*"></label>
+<p><label><input id="pasteOnly" type="checkbox"> 只接受粘贴，测试拖放兜底</label></p>
+<div id="drop">
+  <strong id="state">从参考栏拖一张图到这里</strong>
+  <textarea aria-label="测试输入区" placeholder="也可在此粘贴图片"></textarea>
+</div>
 <output id="result" aria-live="polite"></output>
 <script>
   const drop = document.querySelector("#drop");
   const input = document.querySelector("#original");
+  const state = document.querySelector("#state");
   const result = document.querySelector("#result");
-  let received;
-  let revision = 0;
+  let received, channel, revision = 0;
+  const hasFiles = transfer => transfer?.types.includes("Files");
   async function digest(file) {
     const hash = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
     return [...new Uint8Array(hash)].map(byte => byte.toString(16).padStart(2, "0")).join("");
@@ -27,19 +35,37 @@
     const original = input.files[0];
     const [hash, expected] = await Promise.all([digest(received), original && digest(original)]);
     if (current !== revision) return;
-    result.textContent = [received.name, received.type + " · " + received.size + " 字节", "SHA-256 " + hash,
-      original ? (hash === expected ? "与本地原图字节一致" : "与本地原图字节不同") : "选择本地原图可核对字节"].join("\n");
+    result.textContent = [channel, received.name, received.type + " · " + received.size + " 字节", "SHA-256 " + hash,
+      original ? (hash === expected ? "与本地原图字节一致" : "与本地原图字节不同") : "选择本地原图可核对字节",
+      original && (received.name === original.name && received.type === original.type ? "文件名和 MIME 一致" : "文件名或 MIME 不同")].filter(Boolean).join("\n");
   }
-  function readTransfer(transfer) {
-    received = transfer.files[0];
-    if (!received) {
-      ++revision;
-      result.textContent = "未收到文件。收到的数据类型：" + [...transfer.types].join(", ");
-    } else void compare();
+  function reset() {
+    drop.classList.remove("over");
+    state.textContent = "从参考栏拖一张图到这里";
   }
   input.addEventListener("change", compare);
-  drop.addEventListener("dragover", event => { event.preventDefault(); event.dataTransfer.dropEffect = "copy"; });
-  drop.addEventListener("drop", event => { event.preventDefault(); readTransfer(event.dataTransfer); });
-  drop.addEventListener("paste", event => { event.preventDefault(); readTransfer(event.clipboardData); });
+  function showFileHover(event) {
+    if (!hasFiles(event.dataTransfer)) return;
+    if (!drop.contains(event.target)) { reset(); return; }
+    event.preventDefault();
+    if (drop.classList.contains("over")) return;
+    drop.classList.add("over");
+    state.textContent = "收到 Files，可松手投放";
+  }
+  window.addEventListener("dragenter", showFileHover);
+  window.addEventListener("dragover", showFileHover);
+  window.addEventListener("dragleave", event => {
+    if (hasFiles(event.dataTransfer) && !drop.contains(event.relatedTarget)) reset();
+  });
+  for (const type of ["drop", "paste"]) drop.addEventListener(type, event => {
+    const transfer = event.dataTransfer || event.clipboardData;
+    if (!hasFiles(transfer)) return;
+    reset();
+    if (type === "drop" && document.querySelector("#pasteOnly").checked) return;
+    event.preventDefault();
+    received = transfer.files[0];
+    channel = (event.isTrusted ? "浏览器" : "投放桥") + " " + type;
+    void compare();
+  });
 </script>
 </html>

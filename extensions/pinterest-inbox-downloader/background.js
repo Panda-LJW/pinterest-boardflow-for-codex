@@ -1,4 +1,4 @@
-importScripts("shared.js");
+importScripts("shared.js", "drop-background.js");
 
 const {
   buildDownloadFilename,

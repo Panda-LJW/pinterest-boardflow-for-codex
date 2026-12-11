@@ -4,6 +4,9 @@ const reason = document.querySelector("#reason");
 const recovery = document.querySelector("#recovery");
 const toggle = document.querySelector("#showDownloader");
 const copy = document.querySelector("#copy");
+const allowDrop = document.querySelector("#allowDrop");
+const dropAccess = { origins: chrome.runtime.getManifest().optional_host_permissions };
+let currentDrag;
 const host = "com.boardflow.connector";
 const sessionKey = "referenceSessionId";
 let connection;
@@ -20,6 +23,7 @@ function dispose() {
   connection?.disconnect();
   connection = null;
   frameOrigin = null;
+  currentDrag = null;
 }
 
 function failed(message, reconnect) {
@@ -106,6 +110,13 @@ async function connect() {
 }
 window.addEventListener("message", event => {
   if (!frameOrigin || event.origin !== frameOrigin || event.source !== board.contentWindow) return;
+  if (event.data?.kind === "boardflow:drag") {
+    const { id, asset } = event.data;
+    if (typeof asset?.url === "string" && asset.url.startsWith(frameOrigin + "/originals/")) {
+      currentDrag = { id, asset };
+    }
+    return;
+  }
   if (event.data === "boardflow:ready") {
     clearTimeout(frameTimer);
     retried = false;
@@ -115,6 +126,34 @@ window.addEventListener("message", event => {
     failed("与看板服务的连接已中断。", true);
   }
 });
+chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (message?.type === "boardflow:describe" && sender.id === chrome.runtime.id &&
+      !sender.tab && currentDrag && message.id === currentDrag.id) respond(currentDrag.asset);
+});
+
+let accessRevision = 0;
+async function refreshDropAccess() {
+  const revision = ++accessRevision;
+  let enabled = false;
+  try {
+    if (await chrome.permissions.contains(dropAccess)) {
+      enabled = (await chrome.runtime.sendMessage({ type: "boardflow:enable" }))?.enabled;
+    }
+  } finally {
+    if (revision === accessRevision) allowDrop.hidden = Boolean(enabled);
+  }
+}
+function updateDropButton() {
+  refreshDropAccess().catch(() => { allowDrop.title = "点此重试"; });
+}
+allowDrop.addEventListener("click", async () => {
+  try {
+    if (await chrome.permissions.request(dropAccess)) updateDropButton();
+  } catch { allowDrop.title = "点此重试"; }
+});
+chrome.permissions.onAdded.addListener(updateDropButton);
+chrome.permissions.onRemoved.addListener(updateDropButton);
+updateDropButton();
 document.querySelector("#retry").addEventListener("click", () => { retried = false; void connect(); });
 copy.addEventListener("click", async () => {
   try { await navigator.clipboard.writeText("npm run install-connector"); copy.textContent = "已复制"; }

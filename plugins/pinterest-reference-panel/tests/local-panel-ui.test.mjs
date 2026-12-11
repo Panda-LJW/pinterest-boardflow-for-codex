@@ -26,7 +26,7 @@ function createHarness(fetch, localStorage, sidepanelParent = "") {
   const timers = new Map();
   let timerId = 0;
   const context = {
-    fetch, localStorage, AbortController, Headers, URL, URLSearchParams, Error,
+    fetch, localStorage, AbortController, Headers, URL, URLSearchParams, Error, crypto,
     setTimeout(callback, delay) {
       const id = ++timerId;
       timers.set(id, { callback, delay });
@@ -340,7 +340,7 @@ test("clicking image and path controls preserves the original preference across 
   ]);
 });
 
-test("side-panel drags preserve the native image file, advertise the original URL and suppress the subsequent card click", () => {
+test("side-panel drags publish the original and a protected-mode lookup ID, then suppress the subsequent card click", () => {
   const harness = createHarness(async () => {}, undefined, "chrome-extension://oohnfleccdmfbggpnfdefgpbiabdhnke");
   const original = { url: "/originals/abc/key/sample.png", fileName: "sample.png", mime: "image/png" };
   const trigger = node();
@@ -350,10 +350,21 @@ test("side-panel drags preserve the native image file, advertise the original UR
   const url = harness.window.location.origin + original.url;
   Object.assign(image, { currentSrc: url, complete: true, naturalWidth: 1280 });
   const types = new Map();
+  let relayed;
+  harness.window.parent = { postMessage(message, target) {
+    assert.equal(target, "chrome-extension://oohnfleccdmfbggpnfdefgpbiabdhnke");
+    relayed = message;
+  } };
+  image.fire("pointerdown", { button: 0 });
+  const stagedId = relayed.id;
   image.fire("dragstart", { target: image, dataTransfer: { setData: (key, value) => types.set(key, value) } });
   assert.equal(types.get("text/uri-list"), url);
   assert.equal(types.get("text/html"), '<img src="' + url + '">');
   assert.equal(types.get("DownloadURL"), "image/png:sample.png:" + url);
+  const asset = { url, name: "sample.png", type: "image/png" };
+  assert.deepEqual(JSON.parse(types.get("application/x-boardflow-asset")), asset);
+  assert.deepEqual(JSON.parse(JSON.stringify(relayed.asset)), asset);
+  assert.equal(types.get("application/x-boardflow-drag-" + stagedId), stagedId);
   let suppressed = 0;
   const click = { detail: 1, stopImmediatePropagation: () => suppressed++ };
   trigger.fire("click", click);

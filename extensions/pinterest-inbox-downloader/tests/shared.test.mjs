@@ -112,15 +112,16 @@ test("accepts only static HTTPS pinimg assets and selects the largest srcset", a
 test("manifest keeps the browser permission surface narrow", async () => {
   const manifest = JSON.parse(await readFile(new URL("manifest.json", extensionRoot), "utf8"));
   assert.equal(manifest.name, "Pinterest BoardFlow Downloader");
-  assert.equal(manifest.version, "0.6.0");
-  assert.deepEqual(manifest.permissions, ["downloads", "offscreen", "storage", "sidePanel", "nativeMessaging", "contextMenus"]);
+  assert.equal(manifest.version, "0.6.1");
+  assert.deepEqual(manifest.permissions, ["downloads", "offscreen", "storage", "sidePanel", "nativeMessaging", "contextMenus", "scripting"]);
   assert.equal(manifest.side_panel.default_path, "sidepanel.html");
   assert.deepEqual(manifest.commands._execute_action.suggested_key, { default: "Alt+Shift+B", mac: "Option+Shift+B" });
   const der = Buffer.from(manifest.key, "base64");
   assert.equal(createPublicKey({ key: der, format: "der", type: "spki" }).asymmetricKeyType, "rsa");
   const id = [...createHash("sha256").update(der).digest("hex").slice(0, 32)].map(c => String.fromCharCode(97 + parseInt(c, 16))).join("");
   assert.equal(id, "oohnfleccdmfbggpnfdefgpbiabdhnke");
-  assert.deepEqual(manifest.host_permissions, ["https://*.pinterest.com/*", "https://*.pinimg.com/*"]);
+  assert.deepEqual(manifest.host_permissions, ["https://*.pinterest.com/*", "https://*.pinimg.com/*", "http://127.0.0.1/*"]);
+  assert.deepEqual(manifest.optional_host_permissions, ["http://*/*", "https://*/*"]);
   assert.deepEqual(manifest.content_scripts[0].matches, ["https://*.pinterest.com/*"]);
 });
 

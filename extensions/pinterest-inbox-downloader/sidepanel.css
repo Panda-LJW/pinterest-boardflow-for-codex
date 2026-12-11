@@ -6,7 +6,8 @@
 }
 * { box-sizing: border-box; }
 body { margin: 0; height: 100dvh; display: flex; flex-direction: column; }
-header { display: flex; justify-content: flex-end; padding: 4px 12px; border-bottom: 1px solid #201e1b12; }
+header { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px 8px; padding: 4px 12px; border-bottom: 1px solid #201e1b12; }
+#allowDrop { margin-right: auto; padding: 2px 8px; font-size: 11px; color: #84253c; }
 label, button {
   border: 1px solid #201e1b20;
   border-radius: 999px;

@@ -10,12 +10,27 @@ const id = "a".repeat(32);
 function event() {
   const listeners = new Set();
   return { addListener: fn => listeners.add(fn), removeListener: fn => listeners.delete(fn),
-    fire: arg => { for (const fn of [...listeners]) fn(arg); } };
+    fire: (...args) => { for (const fn of [...listeners]) fn(...args); } };
 }
-function panel(store = {}, respond = () => ({ url: origin + "/?ref=" + id, referenceSessionId: id, port: 34567 })) {
+function panel(store = {}, respond = () => ({ url: origin + "/?ref=" + id, referenceSessionId: id, port: 34567 }), grant = true) {
   const elements = new Map(), events = new Map(), timers = new Map();
   const calls = [], ports = [];
+  const origins = ["http://*/*", "https://*/*"];
+  let granted = false, requests = 0;
+  const permissions = {
+    contains: async () => granted,
+    request: async access => {
+      assert.deepEqual(Array.from(access.origins), origins);
+      requests++;
+      granted = grant;
+      if (grant) permissions.onAdded.fire();
+      return grant;
+    },
+    onAdded: event(), onRemoved: event()
+  };
   const runtime = {
+    id: "extension-id", onMessage: event(), getManifest: () => ({ optional_host_permissions: origins }),
+    sendMessage: async () => ({ enabled: granted }),
     connectNative(name) {
       assert.equal(name, "com.boardflow.connector");
       const port = { onMessage: event(), onDisconnect: event(), disconnect() {},
@@ -46,15 +61,55 @@ function panel(store = {}, respond = () => ({ url: origin + "/?ref=" + id, refer
     return elements.get(selector);
   }
   runInNewContext(source, {
-    URL, chrome: { runtime, storage: { local: { get: async key => ({ [key]: store[key] }), set: async value => Object.assign(store, value) }, onChanged: event() } },
+    URL, chrome: { runtime, permissions, storage: { local: { get: async key => ({ [key]: store[key] }), set: async value => Object.assign(store, value) }, onChanged: event() } },
     navigator: { locks: { request: async (_name, fn) => fn() } },
     setTimeout: (fn, ms) => { timers.set(fn, ms); return fn; }, clearTimeout: key => timers.delete(key),
     document: { querySelector: get }, window: { addEventListener: (type, fn) => events.set(type, fn) }
   });
-  return { get, calls, store, timers, ports, events, notify(data, overrides = {}) {
+  return { get, calls, store, timers, ports, events, runtime, requests: () => requests,
+    revoke() { granted = false; permissions.onRemoved.fire(); }, notify(data, overrides = {}) {
     events.get("message")({ data, origin, source: get("#board").contentWindow, ...overrides });
   } };
 }
+
+test("the permission button requests access only on click and updates live on grant, denial and revocation", async () => {
+  for (const grant of [false, true]) {
+    const p = panel({}, undefined, grant);
+    await setImmediate();
+    const button = p.get("#allowDrop");
+    assert.equal(button.hidden, false);
+    assert.equal(p.requests(), 0);
+    await button.click();
+    await setImmediate();
+    assert.equal(p.requests(), 1);
+    assert.equal(button.hidden, grant);
+    p.revoke();
+    await setImmediate();
+    assert.equal(button.hidden, false);
+    assert.equal(p.ports.length, 1);
+  }
+});
+
+test("only the connected board can describe its original, and only to the extension worker", async () => {
+  const p = panel();
+  await setImmediate();
+  const asset = { url: origin + "/originals/image", name: "原图.png", type: "image/png" };
+  const drag = { kind: "boardflow:drag", id: "drag-1", asset };
+  const worker = { id: p.runtime.id };
+  function describe(sender = worker, id = drag.id) {
+    let received;
+    p.runtime.onMessage.fire({ type: "boardflow:describe", id }, sender, value => { received = value; });
+    return received;
+  }
+  p.notify(drag, { source: {} });
+  p.notify(drag, { origin: "https://example.com" });
+  p.notify({ ...drag, asset: { ...asset, url: origin + "/api/inbox" } });
+  assert.equal(describe(), undefined);
+  p.notify(drag);
+  assert.equal(describe({ ...worker, tab: { id: 7 } }), undefined);
+  assert.equal(describe(worker, "another-drag"), undefined);
+  assert.equal(describe(), asset);
+});
 
 test("a missing native host shows the install command and Retry", async () => {
   const p = panel({}, () => null);

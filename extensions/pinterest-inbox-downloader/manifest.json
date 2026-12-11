@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Pinterest BoardFlow Downloader",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Collect Pinterest images and open your local BoardFlow reference library beside any webpage.",
   "permissions": [
     "downloads",
@@ -9,11 +9,17 @@
     "storage",
     "sidePanel",
     "nativeMessaging",
-    "contextMenus"
+    "contextMenus",
+    "scripting"
   ],
   "host_permissions": [
     "https://*.pinterest.com/*",
-    "https://*.pinimg.com/*"
+    "https://*.pinimg.com/*",
+    "http://127.0.0.1/*"
+  ],
+  "optional_host_permissions": [
+    "http://*/*",
+    "https://*/*"
   ],
   "background": {
     "service_worker": "background.js"
