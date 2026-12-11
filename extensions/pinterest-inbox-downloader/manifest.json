@@ -1,8 +1,14 @@
 {
   "manifest_version": 3,
   "name": "Pinterest BoardFlow Downloader",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "Collect Pinterest images and open your local BoardFlow reference library beside any webpage.",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
   "permissions": [
     "downloads",
     "offscreen",
@@ -38,7 +44,11 @@
     }
   ],
   "action": {
-    "default_title": "打开 BoardFlow 参考栏"
+    "default_title": "打开 BoardFlow 参考栏",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png"
+    }
   },
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyJmAOPme1+uVio04xIxGDDoQa95HoJ3vipD+EOSjmsU4QHUjKyiu8COOQgato06lJ+tp+7hVfp4pRXLL58/ysBfF119p9qL8R/bPGC1cI7os0vIhFjquo8CRwMwIaQPS1v0jM3mp7G6xaxRVGfiZAFRYbW7Rn1VVkB3rvg1cT+z7yFKyXUvtI43cJnUJPj5RMCPpfzh8A5uDyB1mE0ZV/4oFgrVysfH2Q4ujZSu9lz/fH+U7yyjBHzu06pVx0gigl73MC20HVhvYQUDH4CqoRO7iLc5G7gUD0aSeOW1p5ME6tfSdHAIDXuCCvPuZKA+zGusW8SX3kVtgmbaTO7Xq3QIDAQAB",
   "side_panel": {

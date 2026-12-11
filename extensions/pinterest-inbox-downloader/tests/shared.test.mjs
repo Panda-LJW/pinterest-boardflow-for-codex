@@ -112,7 +112,7 @@ test("accepts only static HTTPS pinimg assets and selects the largest srcset", a
 test("manifest keeps the browser permission surface narrow", async () => {
   const manifest = JSON.parse(await readFile(new URL("manifest.json", extensionRoot), "utf8"));
   assert.equal(manifest.name, "Pinterest BoardFlow Downloader");
-  assert.equal(manifest.version, "0.6.1");
+  assert.equal(manifest.version, "0.6.2");
   assert.deepEqual(manifest.permissions, ["downloads", "offscreen", "storage", "sidePanel", "nativeMessaging", "contextMenus", "scripting"]);
   assert.equal(manifest.side_panel.default_path, "sidepanel.html");
   assert.deepEqual(manifest.commands._execute_action.suggested_key, { default: "Alt+Shift+B", mac: "Option+Shift+B" });
