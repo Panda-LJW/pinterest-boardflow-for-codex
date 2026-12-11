@@ -6,7 +6,7 @@
 
 Chrome 下载器 · 本地瀑布流素材库 · Codex / Claude Code 插件
 
-![版本 0.5.1](https://img.shields.io/badge/版本-0.5.1-e60023) ![macOS · Windows](https://img.shields.io/badge/macOS%20·%20Windows-Chrome%20116%2B-111111) ![Codex · Claude Code](https://img.shields.io/badge/Codex%20·%20Claude%20Code-插件-6b6b6b) ![MIT](https://img.shields.io/badge/license-MIT-6b6b6b)
+![版本 0.6.0](https://img.shields.io/badge/版本-0.6.0-e60023) ![macOS · Windows](https://img.shields.io/badge/macOS%20·%20Windows-Chrome%20116%2B-111111) ![Codex · Claude Code](https://img.shields.io/badge/Codex%20·%20Claude%20Code-插件-6b6b6b) ![MIT](https://img.shields.io/badge/license-MIT-6b6b6b)
 
 [快速开始](#install) · [怎么用](#workflow) · [Chrome 参考栏](#chrome-sidepanel) · [快捷键](#shortcuts) · [常见问题](#faq)
 
