@@ -1,6 +1,6 @@
 {
   "name": "pinterest-reference-panel",
-  "version": "0.6.0+codex.202612111720",
+  "version": "0.6.0+codex.202612111740",
   "description": "Pinterest BoardFlow for Codex combines a Pinterest downloader with a local Board-style masonry dashboard and task-scoped visual references.",
   "author": {
     "name": "Superpanda"
@@ -20,7 +20,9 @@
       "\u542f\u52a8 Pinterest BoardFlow\uff0c\u5e76\u5728\u5f53\u524d\u4efb\u52a1\u53f3\u4fa7\u6253\u5f00 Board \u7011\u5e03\u6d41\u7d20\u6750\u770b\u677f\u3002",
       "\u4f7f\u7528\u6211\u5728\u5f53\u524d\u53c2\u8003\u7bee\u4e2d\u9009\u4e2d\u7684\u56fe\u7247\uff0c\u5148\u9010\u5f20\u67e5\u770b\u539f\u56fe\u3002"
     ],
-    "brandColor": "#E60023"
+    "brandColor": "#E60023",
+    "composerIcon": "./assets/icon.png",
+    "logo": "./assets/logo.png"
   },
   "mcpServers": "./.mcp.json",
   "skills": "./skills/"
