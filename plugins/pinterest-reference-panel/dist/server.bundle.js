@@ -7253,7 +7253,7 @@ var require_dist = __commonJS({
 // src/server.ts
 import { readFileSync as readFileSync3 } from "node:fs";
 import { fileURLToPath as fileURLToPath3 } from "node:url";
-import { dirname as dirname5, join as join6 } from "node:path";
+import { dirname as dirname5, join as join7 } from "node:path";
 
 // ../../node_modules/zod/v3/helpers/util.js
 var util;
@@ -36696,7 +36696,7 @@ function runPowerShell(script, input2 = "", timeoutMs = 15e3, maxOutput = 65536)
   const prelude = "$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);";
   const encoded = Buffer.from(prelude + script, "utf16le").toString("base64");
   return new Promise((resolveRun, rejectRun) => {
-    const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {
+    const child = spawn("powershell.exe", ["-STA", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {
       stdio: ["pipe", "pipe", "ignore"],
       windowsHide: true
     });
@@ -36735,6 +36735,81 @@ async function writeWindowsClipboard(text, timeoutMs) {
     16384 * 2
   );
   return copied.toString("utf8");
+}
+var openWindowsFrame = `
+Add-Type -AssemblyName PresentationCore
+function Read-Frame([string]$path) {
+  $stream = [IO.File]::OpenRead($path)
+  try {
+    $decoder = [Windows.Media.Imaging.BitmapDecoder]::Create($stream, 'PreservePixelFormat', 'OnLoad')
+    return $decoder.Frames[0]
+  } finally { $stream.Dispose() }
+}
+`;
+async function readWindowsImageDimensions(path) {
+  const result = await runPowerShell(openWindowsFrame + `
+    $frame = Read-Frame ([Console]::In.ReadToEnd())
+    [Console]::Write("$($frame.PixelWidth) $($frame.PixelHeight)")
+  `, path);
+  const [width, height] = result.toString("utf8").split(" ").map(Number);
+  if (!width || !height) throw new Error("Invalid image dimensions");
+  return { width, height };
+}
+async function writeWindowsImageClipboard(image) {
+  const result = await runPowerShell(openWindowsFrame + `
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+    $request = [Console]::In.ReadToEnd() | ConvertFrom-Json
+    $files = [Collections.Specialized.StringCollection]::new()
+    $files.AddRange([string[]]$request.files)
+    $data = [Windows.Forms.DataObject]::new()
+    $data.SetFileDropList($files)
+    $bitmap = $request.bitmap
+    if ($bitmap) {
+      if ($bitmap.useSourceBytes) {
+        $encoded = [IO.MemoryStream]::new([IO.File]::ReadAllBytes($bitmap.sourcePath))
+      } else {
+        try { $frame = Read-Frame $bitmap.sourcePath }
+        catch { [Console]::Write("unsupported"); return }
+        if ($bitmap.maxEdge) {
+          $scale = $bitmap.maxEdge / [double][Math]::Max($frame.PixelWidth, $frame.PixelHeight)
+          $frame = [Windows.Media.Imaging.TransformedBitmap]::new($frame, [Windows.Media.ScaleTransform]::new($scale, $scale))
+        }
+        if ($bitmap.format -eq 'jpeg') {
+          $encoder = [Windows.Media.Imaging.JpegBitmapEncoder]::new()
+          $encoder.QualityLevel = 88
+        } else {
+          $encoder = [Windows.Media.Imaging.PngBitmapEncoder]::new()
+        }
+        $encoder.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($frame))
+        $encoded = [IO.MemoryStream]::new()
+        $encoder.Save($encoded)
+        $encoded.Position = 0
+      }
+      $drawing = [Drawing.Bitmap]::new($encoded)
+      $data.SetImage($drawing)
+      $encoded.Position = 0
+      $format = if ($bitmap.format -eq 'jpeg') { 'JFIF' } else { 'PNG' }
+      $data.SetData($format, $false, $encoded)
+    }
+    try {
+      [Windows.Forms.Clipboard]::SetDataObject($data, $true)
+      $check = [Windows.Forms.Clipboard]::GetFileDropList()
+      if ($check.Count -ne $files.Count) { throw 'File count changed' }
+      for ($i = 0; $i -lt $files.Count; $i++) {
+        if (![string]::Equals($files[$i], $check[$i], [StringComparison]::OrdinalIgnoreCase)) { throw 'File changed' }
+      }
+      if ($bitmap -and ![Windows.Forms.Clipboard]::ContainsImage()) { throw 'Missing image' }
+      [Console]::Write("copied")
+    } finally {
+      if ($drawing) { $drawing.Dispose() }
+      if ($encoded) { $encoded.Dispose() }
+    }
+  `, JSON.stringify(image), 3e4);
+  const status = result.toString("utf8");
+  if (status === "unsupported") return false;
+  if (status !== "copied") throw new Error("Clipboard verification failed");
+  return true;
 }
 async function moveToWindowsRecycleBin(filePath) {
   await runPowerShell(
@@ -36881,16 +36956,23 @@ function parseImageDimensions(data) {
   }
   return null;
 }
-async function readImageDimensions(filePath, size) {
-  const handle = await open2(filePath, "r");
+function jpegOrPng(bytes) {
+  if (bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) return "jpeg";
+  if (bytes.toString("latin1", 0, 8) === "\x89PNG\r\n\n") return "png";
+  return null;
+}
+async function readImageHeader(filePath, size) {
+  const handle = await open2(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
-    for (const length of [64 * 1024, 1024 * 1024]) {
-      const buffer = Buffer.alloc(Math.min(length, size));
+    const inspect = async (limit) => {
+      const buffer = Buffer.alloc(Math.min(limit, size));
       const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-      const dimensions = parseImageDimensions(buffer.subarray(0, bytesRead));
-      if (dimensions || bytesRead >= size) return dimensions;
-    }
-    return null;
+      const header = buffer.subarray(0, bytesRead);
+      return { dimensions: parseImageDimensions(header), format: jpegOrPng(header) };
+    };
+    const first = await inspect(64 * 1024);
+    if (first.dimensions || size <= 64 * 1024) return first;
+    return await inspect(1024 * 1024);
   } finally {
     await handle.close();
   }
@@ -36925,7 +37007,7 @@ var IMAGE_TYPES = { ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/
 var MAX_ORIGINAL_THUMBNAIL_BYTES = 25 * 1024 * 1024;
 function looksLikeImage(bytes) {
   const ascii = (start, end) => bytes.toString("latin1", start, end);
-  return bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255 || ascii(0, 8) === "\x89PNG\r\n\n" || ascii(0, 4) === "RIFF" && ascii(8, 12) === "WEBP" || ascii(0, 4) === "GIF8" || ascii(4, 8) === "ftyp";
+  return jpegOrPng(bytes) !== null || ascii(0, 4) === "RIFF" && ascii(8, 12) === "WEBP" || ascii(0, 4) === "GIF8" || ascii(4, 8) === "ftyp";
 }
 async function mapWithConcurrency(values, concurrency, mapper) {
   const results = new Array(values.length);
@@ -37133,7 +37215,7 @@ var InboxService = class {
       const signature = hash2(`${sourceRelativePath}:${fileStat.size}:${fileStat.mtimeMs}`).slice(0, 16);
       let dimensions = this.dimensions.get(signature);
       if (dimensions === void 0) {
-        dimensions = await readImageDimensions(sourcePath, fileStat.size).catch(() => null);
+        dimensions = await readImageHeader(sourcePath, fileStat.size).then((header) => header.dimensions).catch(() => null);
         this.dimensions.set(signature, dimensions);
       }
       return {
@@ -37339,13 +37421,13 @@ var InboxService = class {
 };
 
 // src/panel-daemon.ts
-import { createHash as createHash2 } from "node:crypto";
+import { createHash as createHash3 } from "node:crypto";
 import { spawn as spawn3 } from "node:child_process";
 import { chmodSync, closeSync, mkdirSync as mkdirSync2, openSync, readFileSync as readFileSync2, rmSync as rmSync2, writeFileSync as writeFileSync2 } from "node:fs";
-import { rm as rm2 } from "node:fs/promises";
+import { rm as rm4 } from "node:fs/promises";
 import { createServer as createServer2, request } from "node:http";
 import { tmpdir } from "node:os";
-import { join as join4, resolve as resolve2 } from "node:path";
+import { join as join6, resolve as resolve3 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -37509,13 +37591,262 @@ var ReferenceSessions = class {
 };
 
 // src/local-panel-server.ts
-import { randomBytes as randomBytes3 } from "node:crypto";
-import { constants as constants2, existsSync as existsSync2 } from "node:fs";
-import { open as open3, readFile as readFile2 } from "node:fs/promises";
+import { randomBytes as randomBytes4 } from "node:crypto";
+import { constants as constants3, existsSync as existsSync3 } from "node:fs";
+import { open as open3, readFile as readFile3 } from "node:fs/promises";
 import { createServer } from "node:http";
-import { dirname as dirname3, join as join3 } from "node:path";
+import { dirname as dirname4, join as join5 } from "node:path";
 import { spawn as spawn2 } from "node:child_process";
 import { fileURLToPath } from "node:url";
+
+// src/image-clipboard.ts
+import { execFile as execFile3 } from "node:child_process";
+import { mkdir as mkdir3, mkdtemp, rm as rm3, stat as stat4 } from "node:fs/promises";
+import { join as join4 } from "node:path";
+import { promisify as promisify3 } from "node:util";
+
+// src/workspace.ts
+import { createHash as createHash2, randomBytes as randomBytes3 } from "node:crypto";
+import { execFile as execFile2 } from "node:child_process";
+import { constants as constants2, existsSync as existsSync2 } from "node:fs";
+import { access, copyFile as copyFile2, lstat as lstat2, mkdir as mkdir2, readFile as readFile2, realpath as realpath2, rename as rename2, rm as rm2, stat as stat3 } from "node:fs/promises";
+import { basename as basename2, dirname as dirname3, extname as extname2, join as join3, relative as relative2, resolve as resolve2, sep as sep2 } from "node:path";
+import { promisify as promisify2 } from "node:util";
+var execFileAsync2 = promisify2(execFile2);
+var REFERENCE_MAX_EDGE = 2048;
+var REFERENCE_JPEG_QUALITY = 80;
+function isWithin2(root, candidate) {
+  const pathFromRoot = relative2(root, candidate);
+  return pathFromRoot === "" || !pathFromRoot.startsWith(`..${sep2}`) && pathFromRoot !== "..";
+}
+function safeSegment(value) {
+  const cleaned = value.normalize("NFKC").replace(/[\u0000-\u001f\u007f/\\:*?"<>|]/g, "-").replace(/\.{2,}/g, ".").replace(/\s+/g, " ").trim().replace(/^\.+|\.+$/g, "").slice(0, 96);
+  return cleaned || "reference";
+}
+async function fileHash(path) {
+  return createHash2("sha256").update(await readFile2(path)).digest("hex");
+}
+function parseSipsProperties(stdout) {
+  const property = (name) => stdout.match(new RegExp(`^\\s*${name}:\\s*(.+)\\s*$`, "mi"))?.[1]?.trim() ?? null;
+  const width = Number.parseInt(property("pixelWidth") ?? "", 10);
+  const height = Number.parseInt(property("pixelHeight") ?? "", 10);
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width < 1 || height < 1) throw new Error("\u65E0\u6CD5\u8BFB\u53D6\u56FE\u7247\u5C3A\u5BF8");
+  return { width, height, hasAlpha: /^(yes|true)$/i.test(property("hasAlpha") ?? "") };
+}
+var WorkspaceRegistry = class {
+  roots = /* @__PURE__ */ new Map();
+  derivativeCacheRoot;
+  imageProcessorPath;
+  platform;
+  constructor(options = {}) {
+    this.derivativeCacheRoot = resolve2(options.derivativeCacheRoot ?? join3(appDirectory("cache"), "references"));
+    this.imageProcessorPath = options.imageProcessorPath ?? "/usr/bin/sips";
+    this.platform = options.platform ?? process.platform;
+  }
+  async register(candidate) {
+    if (!candidate) return { available: false, name: null, token: null, reason: "Codex \u672A\u63D0\u4F9B\u5F53\u524D\u5DE5\u4F5C\u533A\u8DEF\u5F84" };
+    try {
+      const canonicalPath = await realpath2(resolve2(candidate));
+      if (!(await stat3(canonicalPath)).isDirectory()) throw new Error("\u5DE5\u4F5C\u533A\u4E0D\u662F\u76EE\u5F55");
+      await access(canonicalPath, constants2.R_OK | constants2.W_OK);
+      const token = randomBytes3(24).toString("base64url");
+      this.roots.set(token, canonicalPath);
+      return { available: true, name: basename2(canonicalPath), token, reason: null };
+    } catch (error62) {
+      return { available: false, name: null, token: null, reason: error62 instanceof Error ? error62.message : String(error62) };
+    }
+  }
+  async importAsset(asset, token) {
+    const workspaceRoot = this.roots.get(token);
+    if (!workspaceRoot) throw new Error("\u5DE5\u4F5C\u533A\u4EE4\u724C\u65E0\u6548\u6216\u5DF2\u8FC7\u671F");
+    const canonicalRoot = await realpath2(workspaceRoot);
+    const destinationDirectory = join3(canonicalRoot, "references", "pinterest", safeSegment(asset.boardId));
+    await mkdir2(destinationDirectory, { recursive: true });
+    const canonicalDestinationDirectory = await realpath2(destinationDirectory);
+    if (!isWithin2(canonicalRoot, canonicalDestinationDirectory)) throw new Error("\u5DE5\u4F5C\u533A\u5B50\u76EE\u5F55\u6307\u5411\u4E86\u6839\u76EE\u5F55\u4E4B\u5916");
+    const prepared = await this.prepareReference(asset);
+    const extension = prepared.extension;
+    const stem = safeSegment(basename2(asset.sourcePath, extname2(asset.sourcePath)));
+    const sourceDigest = await fileHash(prepared.path);
+    let destinationPath = join3(canonicalDestinationDirectory, `${stem}${extension}`);
+    try {
+      if (await fileHash(destinationPath) === sourceDigest) return this.result(canonicalRoot, destinationPath, true, prepared);
+      destinationPath = join3(canonicalDestinationDirectory, `${stem}-${sourceDigest.slice(0, 8)}${extension}`);
+      try {
+        if (await fileHash(destinationPath) === sourceDigest) return this.result(canonicalRoot, destinationPath, true, prepared);
+      } catch {
+      }
+    } catch {
+    }
+    if (!isWithin2(canonicalRoot, await realpath2(dirname3(destinationPath)))) throw new Error("\u76EE\u6807\u8DEF\u5F84\u8D8A\u8FC7\u4E86\u5DE5\u4F5C\u533A\u8FB9\u754C");
+    await copyFile2(prepared.path, destinationPath, constants2.COPYFILE_EXCL);
+    return this.result(canonicalRoot, destinationPath, false, prepared);
+  }
+  async prepareReference(asset) {
+    const sourceExtension = extname2(asset.sourcePath).toLowerCase() === ".jpeg" ? ".jpg" : extname2(asset.sourcePath).toLowerCase();
+    const fallback = (reason) => ({
+      path: asset.sourcePath,
+      extension: sourceExtension,
+      optimization: "fallback",
+      cacheReused: false,
+      reason
+    });
+    if (sourceExtension === ".webp") {
+      return { path: asset.sourcePath, extension: sourceExtension, optimization: "source-lightweight", cacheReused: false, reason: null };
+    }
+    if (this.platform !== "darwin" || !existsSync2(this.imageProcessorPath)) return fallback("macOS sips \u4E0D\u53EF\u7528\uFF0C\u5DF2\u4FDD\u7559\u539F\u6587\u4EF6");
+    let temporaryPath = null;
+    try {
+      const inspected = await execFileAsync2(this.imageProcessorPath, ["-g", "pixelWidth", "-g", "pixelHeight", "-g", "hasAlpha", asset.sourcePath], { timeout: 15e3 });
+      const properties = parseSipsProperties(inspected.stdout);
+      const sourceStat = await stat3(asset.sourcePath);
+      const withinReferenceSize = Math.max(properties.width, properties.height) <= REFERENCE_MAX_EDGE;
+      const reusableFormat = properties.hasAlpha ? sourceExtension === ".png" : sourceExtension === ".jpg";
+      if (withinReferenceSize && reusableFormat) {
+        return { path: asset.sourcePath, extension: sourceExtension, optimization: "source-lightweight", cacheReused: false, reason: null };
+      }
+      const targetExtension = properties.hasAlpha ? ".png" : ".jpg";
+      const recipe = properties.hasAlpha ? `png-${REFERENCE_MAX_EDGE}` : `jpeg-${REFERENCE_MAX_EDGE}-q${REFERENCE_JPEG_QUALITY}`;
+      const digest = await fileHash(asset.sourcePath);
+      await mkdir2(this.derivativeCacheRoot, { recursive: true });
+      const canonicalCacheRoot = await realpath2(this.derivativeCacheRoot);
+      const cachePath = join3(canonicalCacheRoot, `${digest.slice(0, 32)}-${recipe}${targetExtension}`);
+      if (existsSync2(cachePath)) {
+        const cachedStat = await lstat2(cachePath);
+        if (!cachedStat.isFile() || cachedStat.isSymbolicLink() || cachedStat.size < 1) throw new Error("\u5F15\u7528\u7F13\u5B58\u4E0D\u662F\u5B89\u5168\u7684\u666E\u901A\u6587\u4EF6");
+        if (cachedStat.size >= sourceStat.size) {
+          return { path: asset.sourcePath, extension: sourceExtension, optimization: "source-lightweight", cacheReused: false, reason: null };
+        }
+        return { path: cachePath, extension: targetExtension, optimization: "generated", cacheReused: true, reason: null };
+      }
+      temporaryPath = `${cachePath}.${process.pid}.${Date.now()}.tmp${targetExtension}`;
+      const formatArguments = properties.hasAlpha ? ["-s", "format", "png"] : ["-s", "format", "jpeg", "-s", "formatOptions", String(REFERENCE_JPEG_QUALITY)];
+      await execFileAsync2(this.imageProcessorPath, ["-Z", String(REFERENCE_MAX_EDGE), ...formatArguments, asset.sourcePath, "--out", temporaryPath], { timeout: 6e4 });
+      const generatedStat = await stat3(temporaryPath);
+      if (generatedStat.size < 1) throw new Error("\u751F\u6210\u7684\u5F15\u7528\u56FE\u7247\u4E3A\u7A7A");
+      if (generatedStat.size >= sourceStat.size) {
+        await rm2(temporaryPath, { force: true });
+        temporaryPath = null;
+        return { path: asset.sourcePath, extension: sourceExtension, optimization: "source-lightweight", cacheReused: false, reason: null };
+      }
+      await rename2(temporaryPath, cachePath);
+      temporaryPath = null;
+      return { path: cachePath, extension: targetExtension, optimization: "generated", cacheReused: false, reason: null };
+    } catch (error62) {
+      return fallback(error62 instanceof Error ? `\u5F15\u7528\u7248\u751F\u6210\u5931\u8D25\uFF1A${error62.message}` : "\u5F15\u7528\u7248\u751F\u6210\u5931\u8D25");
+    } finally {
+      if (temporaryPath) await rm2(temporaryPath, { force: true });
+    }
+  }
+  result(workspaceRoot, destinationPath, reused, prepared) {
+    return {
+      relativePath: relative2(workspaceRoot, destinationPath).split(sep2).join("/"),
+      fileName: basename2(destinationPath),
+      reused,
+      optimization: prepared.optimization,
+      cacheReused: prepared.cacheReused,
+      optimizationReason: prepared.reason
+    };
+  }
+};
+
+// src/image-clipboard.ts
+var exec = promisify3(execFile3);
+var MAX_EDGE = 2048;
+var MAX_BYTES = 8 * 1024 * 1024;
+var commandOptions = { timeout: 2e4, killSignal: "SIGKILL", maxBuffer: 16384 };
+var UnsupportedImageClipboard = class extends Error {
+  constructor() {
+    super("\u5F53\u524D\u7CFB\u7EDF\u4E0D\u652F\u6301\u590D\u5236\u56FE\u7247\uFF0C\u53EF\u590D\u5236\u8DEF\u5F84");
+  }
+};
+async function imageDimensions(path) {
+  if (process.platform === "win32") return readWindowsImageDimensions(path);
+  if (process.platform !== "darwin") throw new UnsupportedImageClipboard();
+  const { stdout } = await exec("/usr/bin/sips", ["-g", "pixelWidth", "-g", "pixelHeight", path], commandOptions);
+  return parseSipsProperties(stdout);
+}
+async function copyClipboardImages(files, original, writer = writeImageToClipboard) {
+  let bitmap = null;
+  const sourcePath = files[0];
+  if (files.length === 1 && sourcePath) {
+    const { size } = await stat4(sourcePath);
+    const header = await readImageHeader(sourcePath, size);
+    let downscale = false;
+    if (!original) {
+      const dimensions = header.dimensions ?? await imageDimensions(sourcePath);
+      downscale = Math.max(dimensions.width, dimensions.height) > MAX_EDGE;
+    }
+    const preview = downscale || !original && size > MAX_BYTES;
+    bitmap = {
+      sourcePath,
+      format: preview ? "jpeg" : header.format ?? "png",
+      useSourceBytes: !preview && Boolean(header.format),
+      maxEdge: downscale ? MAX_EDGE : null
+    };
+  }
+  await writer({ format: "image", files, bitmap });
+  return { status: "copied", format: "image", count: files.length, downscaled: bitmap?.maxEdge != null };
+}
+var macPasteboard = `
+ObjC.import("AppKit");
+function run(argv) {
+  const { files, type, bitmapPath } = JSON.parse(argv[0]);
+  const items = $.NSMutableArray.alloc.init;
+  const urls = [];
+  for (const file of files) {
+    const url = $.NSURL.fileURLWithPath(file).absoluteString;
+    const item = $.NSPasteboardItem.alloc.init;
+    if (!item.setStringForType(url, "public.file-url")) throw Error("file URL");
+    urls.push(ObjC.unwrap(url));
+    if (bitmapPath) {
+      const bytes = $.NSData.dataWithContentsOfFile(bitmapPath);
+      if (!bytes.length || !item.setDataForType(bytes, type)) throw Error("bitmap");
+    }
+    items.addObject(item);
+  }
+  const board = $.NSPasteboard.generalPasteboard;
+  if (board.isNil()) throw Error("System pasteboard unavailable");
+  board.clearContents;
+  if (!board.writeObjects(items)) throw Error("write");
+  const check = board.pasteboardItems;
+  if (Number(check.count) !== files.length) throw Error("count");
+  for (let i = 0; i < files.length; i++) {
+    const item = check.objectAtIndex(i);
+    if (ObjC.unwrap(item.stringForType("public.file-url")) !== urls[i]) throw Error("file URL changed");
+    if (type && !item.dataForType(type).length) throw Error("missing bitmap");
+  }
+}`;
+async function writeMacImageClipboard({ files, bitmap }) {
+  let directory;
+  let bitmapPath = bitmap?.sourcePath;
+  try {
+    if (bitmap && !bitmap.useSourceBytes) {
+      const cache = appDirectory("cache");
+      await mkdir3(cache, { recursive: true });
+      directory = await mkdtemp(join4(cache, "clipboard-"));
+      bitmapPath = join4(directory, "bitmap." + bitmap.format);
+      const args = ["-s", "format", bitmap.format];
+      if (bitmap.format === "jpeg") args.push("-s", "formatOptions", "88");
+      if (bitmap.maxEdge) args.push("-Z", String(bitmap.maxEdge));
+      await exec("/usr/bin/sips", [...args, bitmap.sourcePath, "--out", bitmapPath], commandOptions);
+    }
+    const payload = JSON.stringify({ files, type: bitmap && "public." + bitmap.format, bitmapPath });
+    await exec("/usr/bin/osascript", ["-l", "JavaScript", "-e", macPasteboard, "--", payload], commandOptions);
+  } finally {
+    if (directory) await rm3(directory, { recursive: true, force: true });
+  }
+}
+async function writeImageToClipboard(value) {
+  if (process.platform === "darwin") return writeMacImageClipboard(value);
+  if (process.platform === "win32") {
+    if (!await writeWindowsImageClipboard(value)) throw new UnsupportedImageClipboard();
+    return;
+  }
+  throw new UnsupportedImageClipboard();
+}
+
+// src/local-panel-server.ts
 var LOOPBACK_HOST = "127.0.0.1";
 var MAX_JSON_BYTES = 2048;
 var MAX_TRASH_BATCH = 100;
@@ -37600,6 +37931,14 @@ function parseAssetId(value) {
   }
   return value;
 }
+function parseCopyRequest(body, key) {
+  if (!body || typeof body !== "object" || Array.isArray(body) || !Object.hasOwn(body, key) || Object.keys(body).some((name) => name !== key && name !== "format" && name !== "original")) {
+    throw new HttpError(400, "\u590D\u5236\u8BF7\u6C42\u65E0\u6548");
+  }
+  const { format = "path", original = false } = body;
+  if (format !== "path" && format !== "image" || typeof original !== "boolean") throw new HttpError(400, "\u590D\u5236\u9009\u9879\u65E0\u6548");
+  return { target: body[key], format, original };
+}
 function parsePort(value) {
   if (value === void 0) return 0;
   if (!Number.isInteger(value) || value < 0 || value > 65535) throw new Error("PINTEREST_PANEL_PORT \u5FC5\u987B\u662F 0 \u5230 65535 \u7684\u6574\u6570");
@@ -37651,7 +37990,7 @@ function runClipboardCommand(command, input2, deadline) {
 }
 async function writeTextToMacClipboard(text) {
   if (process.platform === "win32") return writeTextToWindowsClipboard(text);
-  if (process.platform !== "darwin" || !existsSync2("/usr/bin/pbcopy") || !existsSync2("/usr/bin/pbpaste")) {
+  if (process.platform !== "darwin" || !existsSync3("/usr/bin/pbcopy") || !existsSync3("/usr/bin/pbpaste")) {
     throw new HttpError(503, "\u5F53\u524D\u7CFB\u7EDF\u6CA1\u6709\u53EF\u7528\u7684\u526A\u8D34\u677F\u670D\u52A1");
   }
   if (!text || text.includes("\0") || Buffer.byteLength(text, "utf8") > 16384) {
@@ -37680,17 +38019,29 @@ async function writeTextToWindowsClipboard(text) {
 }
 var writeTextToClipboard = writeTextToMacClipboard;
 async function startLocalPanelServer(options) {
-  const moduleDirectory2 = dirname3(fileURLToPath(import.meta.url));
-  const assetRoot = options.assetRoot ?? join3(moduleDirectory2, "../assets");
+  const moduleDirectory2 = dirname4(fileURLToPath(import.meta.url));
+  const assetRoot = options.assetRoot ?? join5(moduleDirectory2, "../assets");
   const [htmlTemplate, css, javascript] = await Promise.all([
-    readFile2(join3(assetRoot, "local-panel.html"), "utf8"),
-    readFile2(join3(assetRoot, "local-panel.css"), "utf8"),
-    readFile2(join3(assetRoot, "local-panel.js"), "utf8")
+    readFile3(join5(assetRoot, "local-panel.html"), "utf8"),
+    readFile3(join5(assetRoot, "local-panel.css"), "utf8"),
+    readFile3(join5(assetRoot, "local-panel.js"), "utf8")
   ]);
-  const clipboardWriter = options.clipboardWriter ?? writeTextToMacClipboard;
+  const writePath = options.clipboardWriter ?? writeTextToClipboard;
+  async function copyImages(files, original) {
+    try {
+      return await copyClipboardImages(files, original, options.clipboardWriter);
+    } catch (error62) {
+      const nativeError = error62;
+      const missingTool = nativeError?.code === "ENOENT" && nativeError.syscall?.startsWith("spawn");
+      if (error62 instanceof UnsupportedImageClipboard || missingTool) {
+        throw new HttpError(503, "\u5F53\u524D\u7CFB\u7EDF\u4E0D\u652F\u6301\u590D\u5236\u56FE\u7247\uFF0C\u53EF\u590D\u5236\u8DEF\u5F84");
+      }
+      throw new HttpError(503, "\u672A\u80FD\u786E\u8BA4\u56FE\u7247\u5DF2\u5199\u5165\u526A\u8D34\u677F");
+    }
+  }
   const references = options.references ?? new ReferenceSessions(options.inbox);
-  const sessionId = randomBytes3(24).toString("base64url");
-  const csrfToken = randomBytes3(24).toString("base64url");
+  const sessionId = randomBytes4(24).toString("base64url");
+  const csrfToken = randomBytes4(24).toString("base64url");
   let origin = "";
   let expectedHost = "";
   let cookieName = "";
@@ -37779,7 +38130,7 @@ async function startLocalPanelServer(options) {
       if (previewMatch) {
         const asset = await options.inbox.resolveAsset(previewMatch[1] ?? "");
         if (!asset) throw new HttpError(404, "\u539F\u56FE\u5DF2\u4E0D\u5728\u7D20\u6750\u5E93\u4E2D\uFF0C\u8BF7\u5237\u65B0\u540E\u91CD\u8BD5");
-        const file2 = await open3(asset.sourcePath, constants2.O_RDONLY | constants2.O_NOFOLLOW);
+        const file2 = await open3(asset.sourcePath, constants3.O_RDONLY | constants3.O_NOFOLLOW);
         try {
           const info = await file2.stat();
           if (!info.isFile()) throw new HttpError(404, "\u539F\u56FE\u4E0D\u53EF\u7528");
@@ -37809,11 +38160,16 @@ async function startLocalPanelServer(options) {
         return;
       }
       if (method === "POST" && requestUrl.pathname === "/api/references/clipboard") {
-        const body = await readJson(request2);
-        if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).join() !== "revision" || !Number.isInteger(body.revision)) throw new HttpError(400, "\u590D\u5236\u8BF7\u6C42\u9700\u8981\u53C2\u8003\u7BEE\u7248\u672C\u53F7");
-        const selected = await references.resolve(referenceSessionId(), body.revision);
-        await clipboardWriter(selected.files.map((file2) => file2.path).join(process.platform === "win32" ? "\r\n" : "\n"));
-        sendJson(response, 200, { status: "copied", count: selected.files.length });
+        const { target, format, original } = parseCopyRequest(await readJson(request2), "revision");
+        if (typeof target !== "number" || !Number.isInteger(target)) throw new HttpError(400, "\u590D\u5236\u8BF7\u6C42\u9700\u8981\u53C2\u8003\u7BEE\u7248\u672C\u53F7");
+        const selected = await references.resolve(referenceSessionId(), target);
+        const files = selected.files.map((file2) => file2.path);
+        if (format === "image") {
+          sendJson(response, 200, await copyImages(files, original));
+        } else {
+          await writePath(files.join(process.platform === "win32" ? "\r\n" : "\n"));
+          sendJson(response, 200, { status: "copied", count: files.length });
+        }
         return;
       }
       if (method === "POST" && requestUrl.pathname === "/api/refresh") {
@@ -37826,14 +38182,15 @@ async function startLocalPanelServer(options) {
         return;
       }
       if (method === "POST" && requestUrl.pathname === "/api/clipboard") {
-        const body = await readJson(request2);
-        if (!body || typeof body !== "object" || Array.isArray(body)) throw new HttpError(400, "\u590D\u5236\u8BF7\u6C42\u65E0\u6548");
-        const entries = Object.keys(body);
-        if (entries.length !== 1 || entries[0] !== "assetId") throw new HttpError(400, "\u590D\u5236\u8BF7\u6C42\u53EA\u80FD\u63D0\u4EA4\u7D20\u6750 ID");
-        const assetId = parseAssetId(body.assetId);
+        const { target, format, original } = parseCopyRequest(await readJson(request2), "assetId");
+        const assetId = parseAssetId(target);
         const asset = await options.inbox.resolveAsset(assetId);
         if (!asset) throw new HttpError(404, "\u7D20\u6750\u5DF2\u4E0D\u5728 Inbox \u4E2D\uFF0C\u8BF7\u5237\u65B0\u540E\u91CD\u8BD5");
-        await clipboardWriter(asset.sourcePath);
+        if (format === "image") {
+          sendJson(response, 200, await copyImages([asset.sourcePath], original));
+          return;
+        }
+        await writePath(asset.sourcePath);
         sendJson(response, 200, {
           status: "copied",
           assetId,
@@ -37923,14 +38280,14 @@ async function startLocalPanelServer(options) {
 
 // src/panel-daemon.ts
 function daemonPaths(inbox2 = new InboxService()) {
-  const key = createHash2("sha256").update(JSON.stringify([
+  const key = createHash3("sha256").update(JSON.stringify([
     inbox2.inboxRoot,
     inbox2.stagingRoot,
     process.env.PINTEREST_PANEL_STATE_DIR ?? "default"
   ])).digest("hex").slice(0, 20);
-  const stateRoot = join4(resolve2(process.env.PINTEREST_PANEL_STATE_DIR ?? appDirectory("state")), key);
-  const runtimeRoot = join4(tmpdir(), `bf-${userKey()}-${key}`);
-  return { stateRoot, runtimeRoot, socket: controlEndpoint(runtimeRoot, key), lock: join4(runtimeRoot, "owner") };
+  const stateRoot = join6(resolve3(process.env.PINTEREST_PANEL_STATE_DIR ?? appDirectory("state")), key);
+  const runtimeRoot = join6(tmpdir(), `bf-${userKey()}-${key}`);
+  return { stateRoot, runtimeRoot, socket: controlEndpoint(runtimeRoot, key), lock: join6(runtimeRoot, "owner") };
 }
 function unavailable(error62) {
   return ["ENOENT", "ECONNREFUSED", "ECONNRESET", "EPIPE"].includes(error62.code ?? "");
@@ -37984,7 +38341,7 @@ var PanelDaemonClient = class {
         if (!unavailable(error62)) throw error62;
       }
       mkdirSync2(this.paths.stateRoot, { recursive: true, mode: 448 });
-      const log = openSync(join4(this.paths.stateRoot, "service.log"), "a", 384);
+      const log = openSync(join6(this.paths.stateRoot, "service.log"), "a", 384);
       let spawnError;
       let exitCode = null;
       try {
@@ -38042,7 +38399,7 @@ var PanelDaemonClient = class {
 function claimService(paths) {
   mkdirSync2(paths.runtimeRoot, { recursive: true, mode: 448 });
   chmodSync(paths.runtimeRoot, 448);
-  const gate = join4(paths.runtimeRoot, "launching");
+  const gate = join6(paths.runtimeRoot, "launching");
   try {
     mkdirSync2(gate, { mode: 448 });
   } catch (error62) {
@@ -38051,7 +38408,7 @@ function claimService(paths) {
   }
   try {
     try {
-      const owner = Number(readFileSync2(join4(paths.lock, "pid"), "utf8"));
+      const owner = Number(readFileSync2(join6(paths.lock, "pid"), "utf8"));
       if (!Number.isInteger(owner) || owner <= 0) throw new Error("BoardFlow service owner is invalid");
       try {
         process.kill(owner, 0);
@@ -38064,7 +38421,7 @@ function claimService(paths) {
     }
     rmSync2(paths.lock, { recursive: true, force: true });
     mkdirSync2(paths.lock, { mode: 448 });
-    writeFileSync2(join4(paths.lock, "pid"), String(process.pid), { mode: 384 });
+    writeFileSync2(join6(paths.lock, "pid"), String(process.pid), { mode: 384 });
     return true;
   } finally {
     rmSync2(gate, { recursive: true, force: true });
@@ -38096,8 +38453,8 @@ async function runPanelDaemon() {
     await stopPanel();
     await inbox2.close();
     await closingControl;
-    if (!isWindows()) await rm2(paths.socket, { force: true });
-    await rm2(paths.lock, { recursive: true, force: true });
+    if (!isWindows()) await rm4(paths.socket, { force: true });
+    await rm4(paths.lock, { recursive: true, force: true });
   })();
   const onSignal = (signal) => {
     log(`received ${signal}`);
@@ -38122,8 +38479,8 @@ async function runPanelDaemon() {
     return localPanelStop;
   }
   try {
-    const references = new ReferenceSessions(inbox2, join4(paths.stateRoot, "references.json"));
-    const portPath = join4(paths.stateRoot, "web.json");
+    const references = new ReferenceSessions(inbox2, join6(paths.stateRoot, "references.json"));
+    const portPath = join6(paths.stateRoot, "web.json");
     const stored = readState(portPath);
     if (stored !== void 0 && (!stored || typeof stored !== "object" || !("port" in stored) || !Number.isInteger(stored.port) || Number(stored.port) < 1 || Number(stored.port) > 65535)) {
       throw new Error("BoardFlow saved port is invalid");
@@ -38189,7 +38546,7 @@ async function runPanelDaemon() {
     };
     await inbox2.start();
     if (saved?.port && saved.enabled !== false) await ensurePanel();
-    if (!isWindows()) await rm2(paths.socket, { force: true });
+    if (!isWindows()) await rm4(paths.socket, { force: true });
     control = createServer2((req, res) => {
       void (async () => {
         if (req.method !== "POST" || req.url !== "/rpc") throw new Error("invalid RPC request");
@@ -38228,155 +38585,10 @@ async function runPanelDaemon() {
   }
 }
 
-// src/workspace.ts
-import { createHash as createHash3, randomBytes as randomBytes4 } from "node:crypto";
-import { execFile as execFile2 } from "node:child_process";
-import { constants as constants3, existsSync as existsSync3 } from "node:fs";
-import { access, copyFile as copyFile2, lstat as lstat2, mkdir as mkdir2, readFile as readFile3, realpath as realpath2, rename as rename2, rm as rm3, stat as stat3 } from "node:fs/promises";
-import { basename as basename2, dirname as dirname4, extname as extname2, join as join5, relative as relative2, resolve as resolve3, sep as sep2 } from "node:path";
-import { promisify as promisify2 } from "node:util";
-var execFileAsync2 = promisify2(execFile2);
-var REFERENCE_MAX_EDGE = 2048;
-var REFERENCE_JPEG_QUALITY = 80;
-function isWithin2(root, candidate) {
-  const pathFromRoot = relative2(root, candidate);
-  return pathFromRoot === "" || !pathFromRoot.startsWith(`..${sep2}`) && pathFromRoot !== "..";
-}
-function safeSegment(value) {
-  const cleaned = value.normalize("NFKC").replace(/[\u0000-\u001f\u007f/\\:*?"<>|]/g, "-").replace(/\.{2,}/g, ".").replace(/\s+/g, " ").trim().replace(/^\.+|\.+$/g, "").slice(0, 96);
-  return cleaned || "reference";
-}
-async function fileHash(path) {
-  return createHash3("sha256").update(await readFile3(path)).digest("hex");
-}
-function parseSipsProperties(stdout) {
-  const property = (name) => stdout.match(new RegExp(`^\\s*${name}:\\s*(.+)\\s*$`, "mi"))?.[1]?.trim() ?? null;
-  const width = Number.parseInt(property("pixelWidth") ?? "", 10);
-  const height = Number.parseInt(property("pixelHeight") ?? "", 10);
-  if (!Number.isFinite(width) || !Number.isFinite(height) || width < 1 || height < 1) throw new Error("\u65E0\u6CD5\u8BFB\u53D6\u56FE\u7247\u5C3A\u5BF8");
-  return { width, height, hasAlpha: /^(yes|true)$/i.test(property("hasAlpha") ?? "") };
-}
-var WorkspaceRegistry = class {
-  roots = /* @__PURE__ */ new Map();
-  derivativeCacheRoot;
-  imageProcessorPath;
-  platform;
-  constructor(options = {}) {
-    this.derivativeCacheRoot = resolve3(options.derivativeCacheRoot ?? join5(appDirectory("cache"), "references"));
-    this.imageProcessorPath = options.imageProcessorPath ?? "/usr/bin/sips";
-    this.platform = options.platform ?? process.platform;
-  }
-  async register(candidate) {
-    if (!candidate) return { available: false, name: null, token: null, reason: "Codex \u672A\u63D0\u4F9B\u5F53\u524D\u5DE5\u4F5C\u533A\u8DEF\u5F84" };
-    try {
-      const canonicalPath = await realpath2(resolve3(candidate));
-      if (!(await stat3(canonicalPath)).isDirectory()) throw new Error("\u5DE5\u4F5C\u533A\u4E0D\u662F\u76EE\u5F55");
-      await access(canonicalPath, constants3.R_OK | constants3.W_OK);
-      const token = randomBytes4(24).toString("base64url");
-      this.roots.set(token, canonicalPath);
-      return { available: true, name: basename2(canonicalPath), token, reason: null };
-    } catch (error62) {
-      return { available: false, name: null, token: null, reason: error62 instanceof Error ? error62.message : String(error62) };
-    }
-  }
-  async importAsset(asset, token) {
-    const workspaceRoot = this.roots.get(token);
-    if (!workspaceRoot) throw new Error("\u5DE5\u4F5C\u533A\u4EE4\u724C\u65E0\u6548\u6216\u5DF2\u8FC7\u671F");
-    const canonicalRoot = await realpath2(workspaceRoot);
-    const destinationDirectory = join5(canonicalRoot, "references", "pinterest", safeSegment(asset.boardId));
-    await mkdir2(destinationDirectory, { recursive: true });
-    const canonicalDestinationDirectory = await realpath2(destinationDirectory);
-    if (!isWithin2(canonicalRoot, canonicalDestinationDirectory)) throw new Error("\u5DE5\u4F5C\u533A\u5B50\u76EE\u5F55\u6307\u5411\u4E86\u6839\u76EE\u5F55\u4E4B\u5916");
-    const prepared = await this.prepareReference(asset);
-    const extension = prepared.extension;
-    const stem = safeSegment(basename2(asset.sourcePath, extname2(asset.sourcePath)));
-    const sourceDigest = await fileHash(prepared.path);
-    let destinationPath = join5(canonicalDestinationDirectory, `${stem}${extension}`);
-    try {
-      if (await fileHash(destinationPath) === sourceDigest) return this.result(canonicalRoot, destinationPath, true, prepared);
-      destinationPath = join5(canonicalDestinationDirectory, `${stem}-${sourceDigest.slice(0, 8)}${extension}`);
-      try {
-        if (await fileHash(destinationPath) === sourceDigest) return this.result(canonicalRoot, destinationPath, true, prepared);
-      } catch {
-      }
-    } catch {
-    }
-    if (!isWithin2(canonicalRoot, await realpath2(dirname4(destinationPath)))) throw new Error("\u76EE\u6807\u8DEF\u5F84\u8D8A\u8FC7\u4E86\u5DE5\u4F5C\u533A\u8FB9\u754C");
-    await copyFile2(prepared.path, destinationPath, constants3.COPYFILE_EXCL);
-    return this.result(canonicalRoot, destinationPath, false, prepared);
-  }
-  async prepareReference(asset) {
-    const sourceExtension = extname2(asset.sourcePath).toLowerCase() === ".jpeg" ? ".jpg" : extname2(asset.sourcePath).toLowerCase();
-    const fallback = (reason) => ({
-      path: asset.sourcePath,
-      extension: sourceExtension,
-      optimization: "fallback",
-      cacheReused: false,
-      reason
-    });
-    if (sourceExtension === ".webp") {
-      return { path: asset.sourcePath, extension: sourceExtension, optimization: "source-lightweight", cacheReused: false, reason: null };
-    }
-    if (this.platform !== "darwin" || !existsSync3(this.imageProcessorPath)) return fallback("macOS sips \u4E0D\u53EF\u7528\uFF0C\u5DF2\u4FDD\u7559\u539F\u6587\u4EF6");
-    let temporaryPath = null;
-    try {
-      const inspected = await execFileAsync2(this.imageProcessorPath, ["-g", "pixelWidth", "-g", "pixelHeight", "-g", "hasAlpha", asset.sourcePath], { timeout: 15e3 });
-      const properties = parseSipsProperties(inspected.stdout);
-      const sourceStat = await stat3(asset.sourcePath);
-      const withinReferenceSize = Math.max(properties.width, properties.height) <= REFERENCE_MAX_EDGE;
-      const reusableFormat = properties.hasAlpha ? sourceExtension === ".png" : sourceExtension === ".jpg";
-      if (withinReferenceSize && reusableFormat) {
-        return { path: asset.sourcePath, extension: sourceExtension, optimization: "source-lightweight", cacheReused: false, reason: null };
-      }
-      const targetExtension = properties.hasAlpha ? ".png" : ".jpg";
-      const recipe = properties.hasAlpha ? `png-${REFERENCE_MAX_EDGE}` : `jpeg-${REFERENCE_MAX_EDGE}-q${REFERENCE_JPEG_QUALITY}`;
-      const digest = await fileHash(asset.sourcePath);
-      await mkdir2(this.derivativeCacheRoot, { recursive: true });
-      const canonicalCacheRoot = await realpath2(this.derivativeCacheRoot);
-      const cachePath = join5(canonicalCacheRoot, `${digest.slice(0, 32)}-${recipe}${targetExtension}`);
-      if (existsSync3(cachePath)) {
-        const cachedStat = await lstat2(cachePath);
-        if (!cachedStat.isFile() || cachedStat.isSymbolicLink() || cachedStat.size < 1) throw new Error("\u5F15\u7528\u7F13\u5B58\u4E0D\u662F\u5B89\u5168\u7684\u666E\u901A\u6587\u4EF6");
-        if (cachedStat.size >= sourceStat.size) {
-          return { path: asset.sourcePath, extension: sourceExtension, optimization: "source-lightweight", cacheReused: false, reason: null };
-        }
-        return { path: cachePath, extension: targetExtension, optimization: "generated", cacheReused: true, reason: null };
-      }
-      temporaryPath = `${cachePath}.${process.pid}.${Date.now()}.tmp${targetExtension}`;
-      const formatArguments = properties.hasAlpha ? ["-s", "format", "png"] : ["-s", "format", "jpeg", "-s", "formatOptions", String(REFERENCE_JPEG_QUALITY)];
-      await execFileAsync2(this.imageProcessorPath, ["-Z", String(REFERENCE_MAX_EDGE), ...formatArguments, asset.sourcePath, "--out", temporaryPath], { timeout: 6e4 });
-      const generatedStat = await stat3(temporaryPath);
-      if (generatedStat.size < 1) throw new Error("\u751F\u6210\u7684\u5F15\u7528\u56FE\u7247\u4E3A\u7A7A");
-      if (generatedStat.size >= sourceStat.size) {
-        await rm3(temporaryPath, { force: true });
-        temporaryPath = null;
-        return { path: asset.sourcePath, extension: sourceExtension, optimization: "source-lightweight", cacheReused: false, reason: null };
-      }
-      await rename2(temporaryPath, cachePath);
-      temporaryPath = null;
-      return { path: cachePath, extension: targetExtension, optimization: "generated", cacheReused: false, reason: null };
-    } catch (error62) {
-      return fallback(error62 instanceof Error ? `\u5F15\u7528\u7248\u751F\u6210\u5931\u8D25\uFF1A${error62.message}` : "\u5F15\u7528\u7248\u751F\u6210\u5931\u8D25");
-    } finally {
-      if (temporaryPath) await rm3(temporaryPath, { force: true });
-    }
-  }
-  result(workspaceRoot, destinationPath, reused, prepared) {
-    return {
-      relativePath: relative2(workspaceRoot, destinationPath).split(sep2).join("/"),
-      fileName: basename2(destinationPath),
-      reused,
-      optimization: prepared.optimization,
-      cacheReused: prepared.cacheReused,
-      optimizationReason: prepared.reason
-    };
-  }
-};
-
 // src/server.ts
 var PANEL_URI = "ui://pinterest-reference-panel/panel.html";
 var moduleDirectory = dirname5(fileURLToPath3(import.meta.url));
-var panelHtml = readFileSync3(join6(moduleDirectory, "../assets/pinterest-panel.html"), "utf8");
+var panelHtml = readFileSync3(join7(moduleDirectory, "../assets/pinterest-panel.html"), "utf8");
 var inbox = new InboxService();
 var workspaces = new WorkspaceRegistry();
 var daemon = new PanelDaemonClient();
@@ -38674,6 +38886,7 @@ export {
   WorkspaceRegistry,
   appDirectory,
   controlEndpoint,
+  copyClipboardImages,
   daemon,
   daemonPaths,
   inbox,

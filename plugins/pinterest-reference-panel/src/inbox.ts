@@ -220,17 +220,25 @@ export function parseImageDimensions(data: Buffer): ImageDimensions | null {
   return null;
 }
 
-async function readImageDimensions(filePath: string, size: number) {
-  const handle = await open(filePath, "r");
+function jpegOrPng(bytes: Buffer): "jpeg" | "png" | null {
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "jpeg";
+  if (bytes.toString("latin1", 0, 8) === "\x89PNG\r\n\x1a\n") return "png";
+  return null;
+}
+
+export async function readImageHeader(filePath: string, size: number) {
+  const handle = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
-    // JPEG EXIF/ICC segments can push the frame header past the first read.
-    for (const length of [64 * 1024, 1024 * 1024]) {
-      const buffer = Buffer.alloc(Math.min(length, size));
+    const inspect = async (limit: number) => {
+      const buffer = Buffer.alloc(Math.min(limit, size));
       const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-      const dimensions = parseImageDimensions(buffer.subarray(0, bytesRead));
-      if (dimensions || bytesRead >= size) return dimensions;
-    }
-    return null;
+      const header = buffer.subarray(0, bytesRead);
+      return { dimensions: parseImageDimensions(header), format: jpegOrPng(header) };
+    };
+    // Larger JPEG EXIF/ICC segments can push the frame header past the first read.
+    const first = await inspect(64 * 1024);
+    if (first.dimensions || size <= 64 * 1024) return first;
+    return await inspect(1024 * 1024);
   } finally {
     await handle.close();
   }
@@ -270,8 +278,7 @@ const MAX_ORIGINAL_THUMBNAIL_BYTES = 25 * 1024 * 1024;
 // Only hand real image bytes to the page when no resized thumbnail could be made.
 function looksLikeImage(bytes: Buffer) {
   const ascii = (start: number, end: number) => bytes.toString("latin1", start, end);
-  return (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff)
-    || ascii(0, 8) === "\x89PNG\r\n\x1a\n"
+  return jpegOrPng(bytes) !== null
     || (ascii(0, 4) === "RIFF" && ascii(8, 12) === "WEBP")
     || ascii(0, 4) === "GIF8"
     || ascii(4, 8) === "ftyp";
@@ -486,7 +493,7 @@ export class InboxService {
       const signature = hash(`${sourceRelativePath}:${fileStat.size}:${fileStat.mtimeMs}`).slice(0, 16);
       let dimensions = this.dimensions.get(signature);
       if (dimensions === undefined) {
-        dimensions = await readImageDimensions(sourcePath, fileStat.size).catch(() => null);
+        dimensions = await readImageHeader(sourcePath, fileStat.size).then(header => header.dimensions).catch(() => null);
         this.dimensions.set(signature, dimensions);
       }
       return {

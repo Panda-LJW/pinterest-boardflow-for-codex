@@ -5,7 +5,7 @@ import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { InboxService, appDirectory, controlEndpoint, daemonPaths, moveToTrash, userKey, writeTextToClipboard } from "../dist/server.bundle.js";
+import { InboxService, appDirectory, controlEndpoint, copyClipboardImages, daemonPaths, moveToTrash, userKey, writeTextToClipboard } from "../dist/server.bundle.js";
 
 const windowsOnly = { skip: process.platform !== "win32" && "Windows only" };
 const fixture = new URL("../../../docs/images/preview.png", import.meta.url);
@@ -33,6 +33,25 @@ test("Windows clipboard round-trips a multi-line Chinese path list", windowsOnly
   await writeTextToClipboard(text);
   const pasted = execFileSync("powershell.exe", ["-NoProfile", "-Command", "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);Get-Clipboard -Raw"], { encoding: "utf8" });
   assert.equal(pasted.replace(/\r?\n$/, "").replace(/\r\n/g, "\n"), text.replace(/\r\n/g, "\n"));
+});
+
+// Run alongside the text clipboard test in this file so the two writes are sequential.
+test("Windows clipboard keeps the original FileDropList and a bitmap for single images only", windowsOnly, async t => {
+  const root = await mkdtemp(join(tmpdir(), "boardflow-copy-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const first = join(root, "原图 #1.png"), second = join(root, "原图 2.png");
+  await copyFile(fixture, first);
+  await copyFile(fixture, second);
+  const read = () => JSON.parse(execFileSync("powershell.exe", ["-STA", "-NoProfile", "-Command", `
+    [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+    Add-Type -AssemblyName System.Windows.Forms
+    $clip = [Windows.Forms.Clipboard]
+    @{files=@($clip::GetFileDropList()); image=$clip::ContainsImage()} | ConvertTo-Json -Compress
+  `], { encoding: "utf8" }));
+  await copyClipboardImages([first], false);
+  assert.deepEqual(read(), { files: [first], image: true });
+  await copyClipboardImages([second, first], false);
+  assert.deepEqual(read(), { files: [second, first], image: false });
 });
 
 test("Windows trash sends a file to the Recycle Bin", windowsOnly, async (context) => {

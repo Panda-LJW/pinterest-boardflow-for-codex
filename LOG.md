@@ -369,3 +369,14 @@
 - 1440×900 竖图截图待 Claude 核对。当前沙箱阻止 Chromium 启动，沙箱外运行申请未获批，未取得实测亮度。
 - 回滚时只恢复这四处样式：弹窗本体使用原遮罩 rgba(12,12,12,.86) 和 16px 模糊，伪元素恢复透明，圆形控件和操作条描边分别恢复 12% 和 13%。
 - HASH `2643461fc97d`
+
+## 2026-12-11 复制图片与路径
+
+- 卡片、原图预览和参考篮增加图片与路径按钮。⌘C 或 Ctrl+C 复制图片，加 Shift 复制路径。问号菜单记住“始终原图”设置。
+- 两个复制接口沿用素材 ID、会话和参考篮版本校验，缺省仍复制路径。单张保留原文件引用并附位图，多张只写有序的原文件引用。超过 8 MiB 但最长边未超过 2048px 时，只转 JPEG，不放大，也不提示已缩小。
+- macOS 使用 AppKit 的 NSPasteboardItem，按需用 sips 转码，写完核对每个文件 URL。Windows 使用 STA PowerShell、WinForms DataObject 和 WPF 图像解码，写完核对 FileDropList 和单张位图。Windows 可解码的扩展格式取决于本机安装的 WIC 编解码器。[微软 WIC 文档](https://learn.microsoft.com/en-us/windows/win32/wic/-wic-about-windows-imaging-codec)
+- 改动位于插件内的 src/{image-clipboard,local-panel-server,platform,inbox,workspace,server}.ts、assets/local-panel.{html,css,js}、tests/{image-clipboard,local-panel-ui,references,windows}.test.mjs、dist/server.bundle.js 和 .codex-plugin/plugin.json。同步 README 快捷键说明，构建标记为 0.5.1+codex.202612111449。
+- 根目录 npm test 完成类型检查和构建，插件 65 项通过、14 项失败、5 项跳过。13 项为沙箱中的监听或 MCP 集成用例，另 1 项为新增的 Mac 系统剪贴板实测，沙箱内 generalPasteboard 返回 nil，沙箱外运行申请未成功。下载器单独运行 40/40 通过。额外在内存中运行 HTTP 参考篮用例，单图、整组、拒绝非法 ID 和路径错误脱敏断言通过。sips 将 2100px PNG 转为 1111×2048px JPEG。
+- 待 Claude 用工作区新版后台验收系统剪贴板与 Chrome 对话框粘贴、窄窗按钮和动效。Windows 原生用例待 Windows 环境运行。
+- 回滚时按本节文件范围还原此次修改，移除新增的 image-clipboard 源码和测试，恢复原构建标记后重建 bundle。保留此前的工作区改动。
+- HASH `c82c0530ae2c`

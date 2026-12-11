@@ -15,6 +15,7 @@ export { PanelDaemonClient, daemonPaths } from "./panel-daemon.js";
 export { WorkspaceRegistry } from "./workspace.js";
 export { appDirectory, controlEndpoint, userKey } from "./platform.js";
 export { moveToTrash } from "./inbox.js";
+export { copyClipboardImages } from "./image-clipboard.js";
 export { writeTextToClipboard } from "./local-panel-server.js";
 export { ReferenceSessions, ReferenceError } from "./references.js";
 

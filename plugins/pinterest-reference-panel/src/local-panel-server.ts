@@ -6,6 +6,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { dirname, join } from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { copyClipboardImages, UnsupportedImageClipboard, type ClipboardWriter } from "./image-clipboard.js";
 import { InboxService } from "./inbox.js";
 import { ReferenceError, ReferenceSessions, REFERENCE_SESSION_PATTERN } from "./references.js";
 
@@ -14,8 +15,6 @@ const MAX_JSON_BYTES = 2_048;
 const MAX_TRASH_BATCH = 100;
 const CLOSE_GRACE_MS = 500;
 const ASSET_ID_PATTERN = /^[a-f0-9]{24}$/;
-
-type ClipboardWriter = (text: string) => Promise<void>;
 
 export type LocalPanelServerOptions = {
   inbox: InboxService;
@@ -119,6 +118,16 @@ function parseAssetId(value: unknown) {
   return value;
 }
 
+function parseCopyRequest(body: unknown, key: "assetId" | "revision") {
+  if (!body || typeof body !== "object" || Array.isArray(body) || !Object.hasOwn(body, key)
+    || Object.keys(body).some(name => name !== key && name !== "format" && name !== "original")) {
+    throw new HttpError(400, "复制请求无效");
+  }
+  const { format = "path", original = false } = body as { format?: unknown; original?: unknown };
+  if ((format !== "path" && format !== "image") || typeof original !== "boolean") throw new HttpError(400, "复制选项无效");
+  return { target: (body as Record<string, unknown>)[key], format, original };
+}
+
 function parsePort(value: number | undefined) {
   if (value === undefined) return 0;
   if (!Number.isInteger(value) || value < 0 || value > 65_535) throw new Error("PINTEREST_PANEL_PORT 必须是 0 到 65535 的整数");
@@ -212,7 +221,19 @@ export async function startLocalPanelServer(options: LocalPanelServerOptions): P
     readFile(join(assetRoot, "local-panel.css"), "utf8"),
     readFile(join(assetRoot, "local-panel.js"), "utf8")
   ]);
-  const clipboardWriter = options.clipboardWriter ?? writeTextToMacClipboard;
+  const writePath = options.clipboardWriter ?? writeTextToClipboard;
+  async function copyImages(files: string[], original: boolean) {
+    try {
+      return await copyClipboardImages(files, original, options.clipboardWriter);
+    } catch (error) {
+      const nativeError = error as NodeJS.ErrnoException | null;
+      const missingTool = nativeError?.code === "ENOENT" && nativeError.syscall?.startsWith("spawn");
+      if (error instanceof UnsupportedImageClipboard || missingTool) {
+        throw new HttpError(503, "当前系统不支持复制图片，可复制路径");
+      }
+      throw new HttpError(503, "未能确认图片已写入剪贴板");
+    }
+  }
   const references = options.references ?? new ReferenceSessions(options.inbox);
   const sessionId = randomBytes(24).toString("base64url");
   const csrfToken = randomBytes(24).toString("base64url");
@@ -341,12 +362,16 @@ export async function startLocalPanelServer(options: LocalPanelServerOptions): P
         return;
       }
       if (method === "POST" && requestUrl.pathname === "/api/references/clipboard") {
-        const body = await readJson(request);
-        if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).join() !== "revision"
-          || !Number.isInteger((body as { revision?: unknown }).revision)) throw new HttpError(400, "复制请求需要参考篮版本号");
-        const selected = await references.resolve(referenceSessionId(), (body as { revision: number }).revision);
-        await clipboardWriter(selected.files.map(file => file.path).join(process.platform === "win32" ? "\r\n" : "\n"));
-        sendJson(response, 200, { status: "copied", count: selected.files.length });
+        const { target, format, original } = parseCopyRequest(await readJson(request), "revision");
+        if (typeof target !== "number" || !Number.isInteger(target)) throw new HttpError(400, "复制请求需要参考篮版本号");
+        const selected = await references.resolve(referenceSessionId(), target);
+        const files = selected.files.map(file => file.path);
+        if (format === "image") {
+          sendJson(response, 200, await copyImages(files, original));
+        } else {
+          await writePath(files.join(process.platform === "win32" ? "\r\n" : "\n"));
+          sendJson(response, 200, { status: "copied", count: files.length });
+        }
         return;
       }
       if (method === "POST" && requestUrl.pathname === "/api/refresh") {
@@ -359,14 +384,15 @@ export async function startLocalPanelServer(options: LocalPanelServerOptions): P
         return;
       }
       if (method === "POST" && requestUrl.pathname === "/api/clipboard") {
-        const body = await readJson(request);
-        if (!body || typeof body !== "object" || Array.isArray(body)) throw new HttpError(400, "复制请求无效");
-        const entries = Object.keys(body);
-        if (entries.length !== 1 || entries[0] !== "assetId") throw new HttpError(400, "复制请求只能提交素材 ID");
-        const assetId = parseAssetId((body as { assetId?: unknown }).assetId);
+        const { target, format, original } = parseCopyRequest(await readJson(request), "assetId");
+        const assetId = parseAssetId(target);
         const asset = await options.inbox.resolveAsset(assetId);
         if (!asset) throw new HttpError(404, "素材已不在 Inbox 中，请刷新后重试");
-        await clipboardWriter(asset.sourcePath);
+        if (format === "image") {
+          sendJson(response, 200, await copyImages([asset.sourcePath], original));
+          return;
+        }
+        await writePath(asset.sourcePath);
         sendJson(response, 200, {
           status: "copied",
           assetId,

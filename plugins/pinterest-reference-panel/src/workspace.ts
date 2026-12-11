@@ -31,7 +31,7 @@ async function fileHash(path: string) {
   return createHash("sha256").update(await readFile(path)).digest("hex");
 }
 
-function parseSipsProperties(stdout: string) {
+export function parseSipsProperties(stdout: string) {
   const property = (name: string) => stdout.match(new RegExp(`^\\s*${name}:\\s*(.+)\\s*$`, "mi"))?.[1]?.trim() ?? null;
   const width = Number.parseInt(property("pixelWidth") ?? "", 10);
   const height = Number.parseInt(property("pixelHeight") ?? "", 10);
