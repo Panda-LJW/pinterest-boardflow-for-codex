@@ -1,11 +1,12 @@
 {
   "name": "pinterest-codex-plugin-workspace",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "private": true,
   "workspaces": [
     "plugins/*"
   ],
   "scripts": {
+    "install-connector": "node plugins/pinterest-reference-panel/dist/connector.bundle.js --install",
     "build": "npm run build --workspace pinterest-reference-panel",
     "check": "npm run check --workspace pinterest-reference-panel",
     "test": "npm test --workspace pinterest-reference-panel && node scripts/node-test.mjs extensions/pinterest-inbox-downloader/tests"

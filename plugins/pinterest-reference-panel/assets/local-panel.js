@@ -1,10 +1,14 @@
 let token = document.querySelector('meta[name="pinterest-panel-token"]')?.content ?? "";
 const referenceSessionId = document.querySelector('meta[name="pinterest-reference-session"]')?.content ?? "";
+const sidepanelParent = document.documentElement?.dataset.sidepanelParent;
+function notifySidepanel(status) {
+  if (sidepanelParent && window.parent !== window) window.parent.postMessage("boardflow:" + status, sidepanelParent);
+}
 const DEFAULT_API_TIMEOUT_MS = 8_000;
 const THUMBNAIL_TIMEOUT_MS = 20_000;
 const REFRESH_TIMEOUT_MS = 120_000;
 const MAX_DELETE_PICKS = 100;
-const elementIds = ["watcherSummary", "refreshButton", "pinsTab", "boardsTab", "statusBanner", "boardFilter", "content", "loadMoreButton", "toast", "searchInput", "clearSearch", "sortSelect", "browseTools", "resultSummary", "listEnd", "referenceTray", "selectionCount", "selectionStatus", "selectionList", "selectionHint", "clearSelection", "copySelection", "previewDialog", "previewPosition", "closePreview", "previewStage", "previewMessage", "previewImage", "previousPreview", "nextPreview", "previewTitle", "previewMeta", "previewCopy", "previewSelect", "previewDelete", "deleteModeButton", "exitDeleteMode", "deleteStack", "stackStrip", "stackList", "stackDelete", "stackCollapse", "stackPile"];
+const elementIds = ["watcherSummary", "refreshButton", "pinsTab", "boardsTab", "statusBanner", "boardFilter", "content", "loadMoreButton", "toast", "searchInput", "clearSearch", "sortSelect", "browseTools", "resultSummary", "listEnd", "referenceTray", "selectionCount", "selectionStatus", "selectionList", "selectionHint", "clearSelection", "copySelection", "copySelectionPath", "copyOriginal", "previewDialog", "previewPosition", "closePreview", "previewStage", "previewMessage", "previewImage", "previousPreview", "nextPreview", "previewTitle", "previewMeta", "previewCopy", "previewCopyPath", "previewSelect", "previewDelete", "deleteModeButton", "exitDeleteMode", "deleteStack", "stackStrip", "stackList", "stackDelete", "stackCollapse", "stackPile"];
 const elements = Object.fromEntries(elementIds.map(id => [id, document.querySelector(`#${id}`)]));
 const state = {
   tab: "pins", boardId: null, boardTitle: null, query: "", sort: "recent",
@@ -54,27 +58,25 @@ function springCurve(response, dampingRatio) {
   return { easing: supported ? `linear(${points.join(", ")})` : "cubic-bezier(.22,1,.36,1)", duration: Math.round(settle * 1000) };
 }
 const SPRING = springCurve(0.44, 0.86);
-// Copying is keyboard-only: ⌘C on macOS, Ctrl+C elsewhere.
 const IS_MAC = /Mac|iPhone|iPad/i.test(globalThis.navigator?.platform || globalThis.navigator?.userAgent || "");
 const COPY_KEY = IS_MAC ? "⌘C" : "Ctrl+C";
+const COPY_PATH_KEY = IS_MAC ? "⇧⌘C" : "Ctrl+Shift+C";
 const PASTE_KEY = IS_MAC ? "⌘V" : "Ctrl+V";
 const TRASH = IS_MAC ? { name: "废纸篓", restore: "可在访达中放回" } : { name: "回收站", restore: "可在回收站中还原" };
 // The page ships macOS wording; on Windows/Linux swap shortcut keys and Trash/Finder names.
 function localizeForPlatform() {
   if (IS_MAC || typeof document.querySelectorAll !== "function") return;
-  for (const key of document.querySelectorAll("kbd")) if (key.textContent?.startsWith("⌘")) key.textContent = `Ctrl+${key.textContent.slice(1)}`;
-  const swap = text => text.replace(/废纸篓/g, "回收站").replace(/可在访达中放回/g, "可在回收站中还原").replace(/访达/g, "文件资源管理器");
+  const swap = text => text.replace(/⇧⌘/g, "Ctrl+Shift+").replace(/⌘/g, "Ctrl+").replace(/废纸篓/g, "回收站").replace(/可在访达中放回/g, "可在回收站中还原").replace(/访达/g, "文件资源管理器");
+  for (const key of document.querySelectorAll("kbd")) key.textContent = swap(key.textContent);
   for (const node of document.querySelectorAll("[title]")) node.title = swap(node.title);
   const walker = document.createTreeWalker?.(document.body, 4);
   for (let text = walker?.nextNode(); text; text = walker.nextNode()) if (/废纸篓|访达/.test(text.nodeValue)) text.nodeValue = swap(text.nodeValue);
 }
-function shortcutLabel(node, text) {
-  if (!node || (node.dataset && node.dataset.label === text)) return;
-  if (node.dataset) node.dataset.label = text;
-  const key = document.createElement("kbd");
-  key.textContent = COPY_KEY;
-  node.replaceChildren(key, ` ${text}`);
-}
+const copyOriginalKey = "boardflow.copyOriginal";
+try { elements.copyOriginal.checked = localStorage.getItem(copyOriginalKey) === "true"; } catch {}
+elements.copyOriginal.addEventListener("change", () => {
+  try { localStorage.setItem(copyOriginalKey, String(elements.copyOriginal.checked)); } catch {}
+});
 function pulseControl(node) {
   playMotion(node, [{ transform: "scale(.86)" }, { transform: "scale(1.1)", offset: .55 }, { transform: "scale(1)" }], { duration: 220 });
 }
@@ -115,7 +117,7 @@ async function refreshSession(failedToken) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), DEFAULT_API_TIMEOUT_MS);
     try {
-      const response = await fetch(`/?ref=${encodeURIComponent(referenceSessionId)}`, {
+      const response = await fetch(`/?ref=${encodeURIComponent(referenceSessionId)}${sidepanelParent ? "&embed=sidepanel" : ""}`, {
         credentials: "same-origin", cache: "no-store", signal: controller.signal
       });
       if (!response.ok) throw new Error("本地面板暂时无法重新连接");
@@ -331,7 +333,7 @@ function updateCopyState(assetId) {
   for (const card of elements.content.querySelectorAll(".pin-card")) if (card.dataset.assetId === assetId) applyCopyState(card, assetId);
   if (state.previewAsset?.id === assetId) {
     elements.previewCopy.setAttribute("aria-busy", String(state.pendingCopies.has(assetId)));
-    shortcutLabel(elements.previewCopy, state.copiedAssetId === assetId ? "已复制 ✓" : "复制路径");
+    elements.previewCopyPath.setAttribute("aria-busy", String(state.pendingCopies.has(assetId)));
   }
 }
 // Writing an attribute, even with the same value, invalidates style for that card.
@@ -358,6 +360,59 @@ function activatePin(asset) {
   if (state.deleteMode) { togglePick(asset); return; }
   if (canSelectReferences()) toggleReference(asset); else void openPreview(asset);
 }
+// Chromium exposes format names, but protects their values until drop. The
+// opaque drag ID lets the extension look up the matching original during hover.
+let stagedDrag;
+function stageOriginalDrag(original) {
+  const asset = { url: new URL(original.url, window.location.origin).href, name: original.fileName, type: original.mime };
+  stagedDrag = { kind: "boardflow:drag", id: crypto.randomUUID(), asset };
+  window.parent.postMessage(stagedDrag, sidepanelParent);
+}
+function writeOriginalDrag(event, original) {
+  const image = event.target;
+  const url = original && new URL(original.url, window.location.origin).href;
+  if (!url || !image.complete || !image.naturalWidth || image.currentSrc !== url) {
+    event.preventDefault();
+    return;
+  }
+  const transfer = event.dataTransfer;
+  transfer.effectAllowed = "copy";
+  transfer.setData("text/uri-list", url);
+  transfer.setData("text/html", '<img src="' + url.replaceAll("&", "&amp;").replaceAll('"', "&quot;") + '">');
+  transfer.setData("DownloadURL", original.mime + ":" + original.fileName.replaceAll(":", "_") + ":" + url);
+  if (stagedDrag?.asset.url !== url) stageOriginalDrag(original);
+  const { id, asset } = stagedDrag;
+  stagedDrag = null;
+  transfer.setData("application/x-boardflow-asset", JSON.stringify(asset));
+  transfer.setData("application/x-boardflow-drag-" + id, id);
+}
+
+function pinOriginal(asset, trigger) {
+  const image = element("img", "");
+  image.alt = asset.title;
+  image.decoding = "async";
+  image.loading = "lazy";
+  let dragged = false;
+  image.addEventListener("pointerdown", event => { if (event.button === 0) stageOriginalDrag(asset.original); });
+  trigger.addEventListener("pointerdown", () => { dragged = false; });
+  trigger.addEventListener("click", event => {
+    if (dragged && event.detail !== 0) event.stopImmediatePropagation();
+  }, true);
+  image.addEventListener("dragstart", event => {
+    dragged = true;
+    writeOriginalDrag(event, asset.original);
+  });
+  image.addEventListener("load", () => {
+    image.classList.add("is-loaded");
+    trigger.querySelector(".thumb-skeleton")?.remove();
+  });
+  image.addEventListener("error", () => {
+    trigger.closest(".thumb-frame")?.classList.add("has-error");
+    trigger.querySelector(".thumb-skeleton")?.remove();
+  });
+  image.src = asset.original.url;
+  return image;
+}
 function pinCard(asset) {
   const card = element("article", "pin-card");
   card.dataset.assetId = asset.id;
@@ -369,7 +424,9 @@ function pinCard(asset) {
     frame.style.setProperty("--thumb-ratio", `${asset.width} / ${asset.height}`);
   }
   const preview = button("preview-trigger", null, `加入参考：${asset.title}`, () => activatePin(asset));
-  preview.append(thumbnailImage(asset.id, asset.title), element("span", "thumb-skeleton"));
+  const image = sidepanelParent && asset.original ? pinOriginal(asset, preview) : thumbnailImage(asset.id, asset.title);
+  if (sidepanelParent && !asset.original) image.draggable = false;
+  preview.append(image, element("span", "thumb-skeleton"));
   const expand = button("pin-expand", null, `放大预览：${asset.title}`, () => void openPreview(asset));
   expand.title = "放大预览";
   expand.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7"/></svg>';
@@ -384,9 +441,12 @@ function pinCard(asset) {
     copy.append(title);
   }
   copy.append(meta);
-  const hint = element("span", "pin-shortcut");
-  shortcutLabel(hint, "复制路径");
-  body.append(copy, hint);
+  const actions = element("div", "pin-copy-actions");
+  actions.append(
+    button("pin-copy", "复制", `复制图片：${asset.title}`, event => void copyAsset(asset, "image", event.currentTarget)),
+    button("copy-path", "路径", `复制路径：${asset.title}`, event => void copyAsset(asset, "path", event.currentTarget))
+  );
+  body.append(copy, actions);
   card.append(frame, body);
   applyCopyState(card, asset.id); applySelectionState(card); applyPickState(card);
   return card;
@@ -516,19 +576,29 @@ function renderContent() {
   hydrateThumbnails();
   maybeAutoLoad();
 }
-async function copyAsset(asset) {
+async function requestCopy({ path, body }, format, count) {
+  const original = format === "image" && elements.copyOriginal.checked;
+  const result = await api(path, { method: "POST", timeoutMs: format === "image" ? 70_000 : DEFAULT_API_TIMEOUT_MS,
+    body: { ...body, format, ...(original ? { original: true } : {}) } });
+  const confirmed = format === "image"
+    ? result.format === "image" && result.count === count && typeof result.downscaled === "boolean"
+    : body.assetId ? result.assetId === body.assetId : result.count === count;
+  if (result.status !== "copied" || !confirmed) {
+    throw new Error(body.assetId ? "未收到复制确认，请重试" : "未收到完整复制确认，请重试");
+  }
+  if (format === "image") return result.downscaled
+    ? "已复制图片 · 原图文件已在剪贴板，预览图缩到 2048px" : "已复制图片 · 粘贴到对话框即可";
+  return body.assetId ? `绝对路径已复制 · 回到对话按 ${PASTE_KEY}` : `已复制 ${count} 张图片的路径 · 回到对话按 ${PASTE_KEY}`;
+}
+async function copyAsset(asset, format = "image", control) {
   if (state.pendingCopies.size || state.copyingSelection) { showToast("正在复制，请稍候"); return; }
   clearCopyFeedback();
   state.pendingCopies.add(asset.id); updateCopyState(asset.id);
   try {
-    const result = await api("/api/clipboard", { method: "POST", body: { assetId: asset.id } });
-    if (result.status !== "copied" || result.assetId !== asset.id) throw new Error("未收到复制确认，请重试");
+    const message = await requestCopy({ path: "/api/clipboard", body: { assetId: asset.id } }, format, 1);
     state.copiedAssetId = asset.id;
-    for (const card of elements.content.querySelectorAll(".pin-card")) if (card.dataset.assetId === asset.id) {
-      playMotion(card.querySelector(".thumb-frame"), [{ transform: "scale(1)" }, { transform: "scale(.97)", offset: .35 }, { transform: "scale(1)" }], { duration: 320 });
-    }
-    if (state.previewAsset?.id === asset.id) pulseControl(elements.previewCopy);
-    showToast(`绝对路径已复制 · 回到对话按 ${PASTE_KEY}`);
+    if (control) pulseControl(control);
+    showToast(message);
   } catch (error) { showToast(error.message || "复制失败，请重试", true); }
   finally { state.pendingCopies.delete(asset.id); updateCopyState(asset.id); }
 }
@@ -548,6 +618,7 @@ async function loadPage({ reset = false } = {}) {
   state.pageLoading = true; state.pageError = null; updateChrome();
   try {
     const params = new URLSearchParams({ limit: "30", sort: requestedSort });
+    if (sidepanelParent) params.set("drag", "1");
     if (requestedCursor) params.set("cursor", requestedCursor);
     if (requestedBoardId) params.set("boardId", requestedBoardId);
     if (requestedQuery && requestedTab === "pins") params.set("q", requestedQuery);
@@ -609,9 +680,8 @@ function updateSelectionStatus() {
   elements.clearSelection.disabled = !entries.length || !state.selection;
   const unusable = !entries.length || unavailable || Boolean(state.selectionError);
   elements.copySelection.dataset.blocked = String(unusable || Boolean(state.selectionPending) || state.copyingSelection);
-  setAttr(elements.copySelection, "aria-disabled", String(unusable));
-  shortcutLabel(elements.copySelection, state.copyingSelection ? "复制中…" : "复制路径");
-  document.body.classList.toggle("has-references", entries.length > 0);
+  elements.copySelection.disabled = unusable;
+  elements.copySelectionPath.disabled = unusable;
   elements.selectionHint.textContent = !referenceSessionId ? "此页可浏览素材；请让 AI 助手为当前任务打开参考篮。"
     : state.selectionError || (unavailable ? "有参考图已变化或不可用，请移除后重新选择。"
       : entries.length ? "回到对话说“使用选中的参考图”" : "点击图片加入参考篮");
@@ -784,7 +854,7 @@ function moveReference(id, offset) {
     return ids;
   });
 }
-async function copySelection() {
+async function copySelection(format = "image") {
   if (state.pendingCopies.size || state.copyingSelection) { showToast("正在复制，请稍候"); return; }
   if (elements.copySelection.dataset.blocked === "true") {
     showToast(state.selectionPending ? "正在保存参考篮，请稍候" : elements.selectionHint.textContent || "参考篮暂时不能复制", !state.selectionPending);
@@ -794,10 +864,9 @@ async function copySelection() {
   state.copyingSelection = true; updateSelectionStatus();
   const expectedCount = state.selection.entries.length;
   try {
-    const result = await api("/api/references/clipboard", { method: "POST", body: { revision: state.selection.revision } });
-    if (result.status !== "copied" || result.count !== expectedCount) throw new Error("未收到完整复制确认，请重试");
-    pulseControl(elements.copySelection);
-    showToast(`已复制 ${result.count} 张图片的路径 · 回到对话按 ${PASTE_KEY}`);
+    const message = await requestCopy({ path: "/api/references/clipboard", body: { revision: state.selection.revision } }, format, expectedCount);
+    pulseControl(format === "image" ? elements.copySelection : elements.copySelectionPath);
+    showToast(message);
   } catch (error) { showToast(error.message || "复制失败", true); await loadSelection(); }
   finally { state.copyingSelection = false; updateSelectionStatus(); }
 }
@@ -1034,9 +1103,21 @@ async function openPreview(asset, direction = 0) {
     playMotion(elements.previewDialog, [{ opacity: 0 }, { opacity: 1 }], { duration: 180 });
   }
   try {
-    const blob = await api(`/api/previews/${asset.id}`, { expectBlob: true, timeoutMs: 30_000, signal: state.previewController.signal });
-    if (generation !== state.previewGeneration || !elements.previewDialog.open) return;
-    const url = URL.createObjectURL(blob); state.previewUrl = url;
+    let url;
+    if (sidepanelParent) {
+      const original = asset.original ?? await api(`/api/original-links/${asset.id}`, { signal: state.previewController.signal });
+      if (generation !== state.previewGeneration || !elements.previewDialog.open) return;
+      elements.previewImage.onpointerdown = event => { if (!zoom.active && event.button === 0) stageOriginalDrag(original); };
+      elements.previewImage.ondragstart = event => {
+        if (zoom.active) event.preventDefault();
+        else writeOriginalDrag(event, original);
+      };
+      url = original.url;
+    } else {
+      const blob = await api(`/api/previews/${asset.id}`, { expectBlob: true, timeoutMs: 30_000, signal: state.previewController.signal });
+      if (generation !== state.previewGeneration || !elements.previewDialog.open) return;
+      url = URL.createObjectURL(blob); state.previewUrl = url;
+    }
     elements.previewImage.onload = () => {
       if (generation !== state.previewGeneration) return;
       const image = elements.previewImage;
@@ -1145,7 +1226,8 @@ async function pollStatus() {
     mergeSummary(result, false); state.offline = false; state.pollDelay = 2000; updateChrome();
     if ((!result.unchanged || state.pageError || knownVersion === null || state.version !== knownVersion) && !state.pageLoading) await loadPage({ reset: true });
     if (referenceSessionId) await loadSelection();
-  } catch { state.offline = true; state.pollDelay = Math.min(10_000, Math.max(2000, state.pollDelay * 2)); updateChrome(); }
+    if (!state.pageError && !state.selectionError) notifySidepanel("ready");
+  } catch { notifySidepanel("offline"); state.offline = true; state.pollDelay = Math.min(10_000, Math.max(2000, state.pollDelay * 2)); updateChrome(); }
   finally { state.polling = false; schedulePoll(); }
 }
 elements.refreshButton.addEventListener("click", () => void refreshNow());
@@ -1284,16 +1366,23 @@ let hoveredAssetId = null;
 elements.content.addEventListener("pointerover", event => { hoveredAssetId = event.target?.closest?.(".pin-card")?.dataset.assetId ?? null; });
 elements.content.addEventListener("pointerleave", () => { hoveredAssetId = null; });
 document.addEventListener("keydown", event => {
-  if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey || String(event.key).toLowerCase() !== "c" || event.repeat) return;
-  if (event.target?.closest?.("input, textarea, select, [contenteditable=''], [contenteditable='true']")) return;
-  if (String(window.getSelection?.() ?? "").trim()) return;
+  if (!(event.metaKey || event.ctrlKey) || event.altKey || String(event.key).toLowerCase() !== "c" || event.repeat) return;
+  if (event.target?.isContentEditable || event.target?.closest?.("input, textarea, select")) return;
+  if (String(window.getSelection?.() ?? "")) return;
   event.preventDefault();
-  if (elements.previewDialog.open && state.previewAsset) { void copyAsset(state.previewAsset); return; }
-  if (state.selection?.entries.length) { void copySelection(); return; }
+  const format = event.shiftKey ? "path" : "image";
+  if (elements.previewDialog.open && state.previewAsset) { void copyAsset(state.previewAsset, format); return; }
+  if (state.selection?.entries.length) { void copySelection(format); return; }
   const hovered = state.assets.find(asset => asset.id === hoveredAssetId);
-  if (hovered) { void copyAsset(hovered); return; }
-  showToast(`点击图片加入参考篮，或把鼠标移到图片上，再按 ${COPY_KEY} 复制路径`);
+  if (hovered) { void copyAsset(hovered, format); return; }
+  const shortcut = event.shiftKey ? COPY_PATH_KEY : COPY_KEY;
+  showToast(`点击图片加入参考篮，或把鼠标移到图片上，再按 ${shortcut} 复制`);
 });
+for (const [control, format] of [[elements.previewCopy, "image"], [elements.previewCopyPath, "path"]]) {
+  control.addEventListener("click", () => { if (state.previewAsset) void copyAsset(state.previewAsset, format, control); });
+}
+elements.copySelection.addEventListener("click", () => void copySelection());
+elements.copySelectionPath.addEventListener("click", () => void copySelection("path"));
 elements.previewSelect.addEventListener("click", () => { if (state.previewAsset) toggleReference(state.previewAsset); });
 elements.previewDelete.addEventListener("click", () => void trashPreviewAsset());
 elements.deleteModeButton.addEventListener("click", () => setDeleteMode(true));
@@ -1309,7 +1398,7 @@ elements.previewDialog.addEventListener("keydown", event => {
   if (event.key === "ArrowLeft") { event.preventDefault(); void navigatePreview(-1); }
   if (event.key === "ArrowRight") { event.preventDefault(); void navigatePreview(1); }
   // Space adds/removes the previewed image as a reference; Z toggles zoom.
-  if (event.key === " " && !event.repeat) { event.preventDefault(); if (state.previewAsset && !elements.previewSelect.disabled) toggleReference(state.previewAsset); }
+  if (event.key === " " && !event.repeat && event.target !== elements.previewCopy && event.target !== elements.previewCopyPath) { event.preventDefault(); if (state.previewAsset && !elements.previewSelect.disabled) toggleReference(state.previewAsset); }
   if ((event.key === "z" || event.key === "Z") && !event.metaKey && !event.ctrlKey && !event.repeat) { event.preventDefault(); toggleZoom(); }
   if ((event.key === "Delete" || event.key === "Backspace") && !event.repeat) { event.preventDefault(); void trashPreviewAsset(); }
 });
@@ -1371,13 +1460,13 @@ window.addEventListener("beforeunload", () => {
   if (state.previewUrl) URL.revokeObjectURL(state.previewUrl);
 });
 localizeForPlatform();
-shortcutLabel(elements.copySelection, "复制路径");
-shortcutLabel(elements.previewCopy, "复制路径");
 if (!token) {
   state.initialLoading = false; state.offline = true;
   elements.content.replaceChildren(emptyState("本地面板会话无效", "请从 Pinterest BoardFlow 插件重新打开。"));
   updateChrome();
 } else {
   renderSelection();
-  void Promise.all([loadPage({ reset: true }), loadSelection()]).finally(() => schedulePoll());
+  void Promise.all([loadPage({ reset: true }), loadSelection()]).then(([loaded]) => {
+    notifySidepanel(loaded && !state.selectionError ? "ready" : "offline");
+  }).finally(() => schedulePoll());
 }

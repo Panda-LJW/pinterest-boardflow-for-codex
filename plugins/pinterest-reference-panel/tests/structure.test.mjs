@@ -7,7 +7,7 @@ const pluginRoot = new URL("../", import.meta.url);
 test("manifest exposes the local MCP server and its narrow read/write scope", async () => {
   const manifest = JSON.parse(await readFile(new URL(".codex-plugin/plugin.json", pluginRoot), "utf8"));
   assert.equal(manifest.name, "pinterest-reference-panel");
-  assert.match(manifest.version, /^0\.5\.1\+codex\./);
+  assert.match(manifest.version, /^0\.6\.0\+codex\./);
   assert.equal(manifest.interface.displayName, "Pinterest BoardFlow");
   assert.equal(manifest.mcpServers, "./.mcp.json");
   assert.deepEqual(manifest.interface.capabilities, ["Interactive", "Read", "Write"]);
@@ -60,7 +60,7 @@ test("local browser panel is independent from the MCP Apps bridge", async () => 
   assert.match(html, /__PINTEREST_PANEL_TOKEN__/);
   assert.match(javascript, /\/api\/clipboard/);
   assert.match(javascript, /body:\s*\{\s*assetId:\s*asset\.id\s*\}/);
-  assert.doesNotMatch(combined, /window\.openai|ui\/initialize|tools\/call|postMessage|sendFollowUpMessage/);
+  assert.doesNotMatch(combined, /window\.openai|ui\/initialize|tools\/call|sendFollowUpMessage/);
   assert.doesNotMatch(javascript, /sourcePath|workspaceRoot|relativePath/);
   assert.match(javascript, /thumbnailActive\s*>=\s*6/);
   assert.match(javascript, /THUMBNAIL_TIMEOUT_MS\s*=\s*20_000/);
@@ -89,4 +89,14 @@ test("local browser panel is independent from the MCP Apps bridge", async () => 
   assert.match(css, /min-height:\s*100dvh/);
   assert.match(html, /Pins/);
   assert.match(html, /Boards/);
+});
+
+test("the embedded header keeps navigation, search and actions while removing the brand lockup", async () => {
+  const css = await readFile(new URL("assets/local-panel.css", pluginRoot), "utf8");
+  const html = await readFile(new URL("assets/local-panel.html", pluginRoot), "utf8");
+  assert.match(css, /\[data-sidepanel-parent\] :is\(\.brand-lockup,\.assistant-hint\) \{ display: none/);
+  for (const row of ["navigation-row", "title-row", "browse-tools"]) {
+    assert.ok(css.includes("[data-sidepanel-parent] ." + row + " { grid-"));
+    assert.ok(html.includes('class="' + row + '"'));
+  }
 });

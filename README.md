@@ -6,9 +6,9 @@
 
 Chrome 下载器 · 本地瀑布流素材库 · Codex / Claude Code 插件
 
-![版本 0.5.1](https://img.shields.io/badge/版本-0.5.1-e60023) ![macOS · Windows](https://img.shields.io/badge/macOS%20·%20Windows-Chrome%20116%2B-111111) ![Codex · Claude Code](https://img.shields.io/badge/Codex%20·%20Claude%20Code-插件-6b6b6b) ![MIT](https://img.shields.io/badge/license-MIT-6b6b6b)
+![版本 0.6.0](https://img.shields.io/badge/版本-0.6.0-e60023) ![macOS · Windows](https://img.shields.io/badge/macOS%20·%20Windows-Chrome%20116%2B-111111) ![Codex · Claude Code](https://img.shields.io/badge/Codex%20·%20Claude%20Code-插件-6b6b6b) ![MIT](https://img.shields.io/badge/license-MIT-6b6b6b)
 
-[快速开始](#install) · [怎么用](#workflow) · [快捷键](#shortcuts) · [常见问题](#faq)
+[快速开始](#install) · [怎么用](#workflow) · [Chrome 参考栏](#chrome-sidepanel) · [快捷键](#shortcuts) · [常见问题](#faq)
 
 </div>
 
@@ -39,7 +39,7 @@ Chrome 下载器 · 本地瀑布流素材库 · Codex / Claude Code 插件
   </tr>
   <tr>
     <td>每张图的状态直接标在卡片上：已保存、下载中、排队中；以前下过的图带一个小 ✓，整板下载时默认跳过。</td>
-    <td>面板可以拖到任意位置，收起后是显示进度的小胶囊。点工具栏图标可隐藏面板，恢复 Pinterest 的正常点击。</td>
+    <td>面板可以拖到任意位置，收起后是显示进度的小胶囊。右键工具栏图标可隐藏下载面板，恢复 Pinterest 的正常点击。</td>
   </tr>
 </table>
 
@@ -70,7 +70,7 @@ Chrome 下载器 · 本地瀑布流素材库 · Codex / Claude Code 插件
 
 > 用选中的参考图，先逐张看一遍。参考第 1 张的配色和第 2 张的版式，帮我设计一张活动海报。
 
-AI 会通过插件拿到这组原图的本地路径，并实际打开每张图再动手。也可以按 <kbd>⌘C</kbd>（Windows 上是 <kbd>Ctrl+C</kbd>）复制整组路径，粘贴到任何地方。
+AI 会通过插件拿到这组原图的本地路径，并实际打开每张图再动手。卡片、预览和参考篮都可以点“复制”或“复制图片”。需要文件位置时点“路径”。复制图片后粘贴到网页对话框的效果待真机验收。
 
 <table>
   <tr>
@@ -83,7 +83,7 @@ AI 会通过插件拿到这组原图的本地路径，并实际打开每张图�
 
 ## 快速开始
 
-需要 **macOS** 或 **Windows 10 / 11**、**Chrome 116+**、**Node.js 20+**，以及 Codex 或 Claude Code 其中之一。Windows 上的命令在 PowerShell 里运行即可。
+需要 **macOS** 或 **Windows 10 / 11**、**Chrome 116+** 和 **Node.js 20+**。使用 AI 插件时另需 Codex 或 Claude Code。Windows 上的命令在 PowerShell 里运行即可。
 
 **1. 获取仓库**
 
@@ -97,7 +97,9 @@ npm ci
 
 打开 `chrome://extensions`，开启右上角的“开发者模式”，点“加载已解压的扩展程序”，选择仓库里的 `extensions/pinterest-inbox-downloader/`。也可以从 [Releases](https://github.com/Panda-LJW/pinterest-boardflow-for-codex/releases/latest) 下载 zip，解压后加载。
 
-**3. 安装 AI 插件**
+只用网页版对话时，接着安装 [Chrome 参考栏](#chrome-sidepanel) 的连接器即可。
+
+**3. 安装 AI 插件（可选）**
 
 在 Codex 中使用，在仓库目录运行：
 
@@ -117,6 +119,25 @@ codex plugin add pinterest-reference-panel@personal
 
 打开 Pinterest，右上角会出现下载器面板。再开一个新对话，说“打开 Pinterest BoardFlow”。
 
+<a id="chrome-sidepanel"></a>
+
+## Chrome 参考栏
+
+参考栏可以常驻在 ChatGPT、Gemini 等网页旁边。它与 AI 插件共用本机素材库，单独保存一个参考篮，关闭 AI 终端后也能使用。
+
+加载仓库里的 `extensions/pinterest-inbox-downloader/`，在仓库根目录运行一次：
+
+```sh
+npm run install-connector
+```
+
+点击工具栏的 BoardFlow 图标，或按 **Alt+Shift+B**（Mac 为 **Option+Shift+B**）。首次拖图前点“允许拖图到网页”并授权，再将卡片或大图预览拖到网页上传区，也可点“复制”后粘贴。大图放大时拖动用于平移，双击还原后即可拖出。右键图标或使用参考栏顶部开关，可以隐藏或显示 Pinterest 下载面板。
+
+- **提示找不到连接器**：确认加载的是 0.6.1 扩展，固定 ID 为 `oohnfleccdmfbggpnfdefgpbiabdhnke`。运行上面的命令，再点“重试”。移动仓库或更换 Node 安装路径后，重新运行同一命令。
+- **更新后仍是旧界面**：在 `chrome://extensions` 点“重新加载”，再刷新已打开的 Pinterest 页面。若旧版后台仍在运行，重新登录系统后先打开参考栏。
+- **卸载连接器**：在仓库根目录运行 `node plugins/pinterest-reference-panel/dist/connector.bundle.js --uninstall`。
+- 若 AI 插件自定义了素材库或状态目录，安装时在终端设置相同的 `PINTEREST_*` 配置，目录使用绝对路径。
+
 <a id="shortcuts"></a>
 
 ## 快捷键
@@ -124,7 +145,8 @@ codex plugin add pinterest-reference-panel@personal
 | 按键 | 作用 |
 | --- | --- |
 | 点击图片 | 加入 / 移出参考篮 |
-| <kbd>⌘C</kbd> · <kbd>Ctrl+C</kbd> | 复制路径：预览中复制当前这张；参考篮有图时复制整组；否则复制鼠标下的那张 |
+| <kbd>⌘C</kbd> · <kbd>Ctrl+C</kbd> | 复制图片，依次优先取当前预览、参考篮整组、鼠标下的图片 |
+| <kbd>⇧⌘C</kbd> · <kbd>Ctrl+Shift+C</kbd> | 按相同顺序复制绝对路径 |
 | <kbd>Esc</kbd> | 清空参考篮（预览打开时则是关闭预览） |
 | <kbd>⌘Z</kbd> · <kbd>Ctrl+Z</kbd> | 8 秒内撤销清空 |
 | <kbd>空格</kbd> | 预览中：加入 / 移出参考篮 |
@@ -221,8 +243,8 @@ npm test        # 构建插件，并运行插件与下载器的全部测试
 
 | 目录 | 内容 |
 | --- | --- |
-| [`extensions/pinterest-inbox-downloader/`](extensions/pinterest-inbox-downloader/) | Chrome 下载器（Manifest V3） |
-| [`plugins/pinterest-reference-panel/`](plugins/pinterest-reference-panel/) | AI 插件：MCP 服务、本地看板与测试 |
+| [`extensions/pinterest-inbox-downloader/`](extensions/pinterest-inbox-downloader/) | Chrome 下载器与侧边栏（Manifest V3） |
+| [`plugins/pinterest-reference-panel/`](plugins/pinterest-reference-panel/) | MCP 服务、本地连接器、看板与测试 |
 | [`SPEC.md`](SPEC.md) · [`docs/UX-PLAN.md`](docs/UX-PLAN.md) | 设计边界与验收标准 |
 | [`LOG.md`](LOG.md) | 实施与验证记录 |
 

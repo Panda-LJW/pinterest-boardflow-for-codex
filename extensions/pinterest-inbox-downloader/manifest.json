@@ -1,16 +1,25 @@
 {
   "manifest_version": 3,
   "name": "Pinterest BoardFlow Downloader",
-  "version": "0.5.0",
-  "description": "Download Pinterest images into a local Board library for the Pinterest BoardFlow Codex plugin.",
+  "version": "0.6.1",
+  "description": "Collect Pinterest images and open your local BoardFlow reference library beside any webpage.",
   "permissions": [
     "downloads",
     "offscreen",
-    "storage"
+    "storage",
+    "sidePanel",
+    "nativeMessaging",
+    "contextMenus",
+    "scripting"
   ],
   "host_permissions": [
     "https://*.pinterest.com/*",
-    "https://*.pinimg.com/*"
+    "https://*.pinimg.com/*",
+    "http://127.0.0.1/*"
+  ],
+  "optional_host_permissions": [
+    "http://*/*",
+    "https://*/*"
   ],
   "background": {
     "service_worker": "background.js"
@@ -29,6 +38,21 @@
     }
   ],
   "action": {
-    "default_title": "Pinterest BoardFlow Downloader"
+    "default_title": "打开 BoardFlow 参考栏"
+  },
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyJmAOPme1+uVio04xIxGDDoQa95HoJ3vipD+EOSjmsU4QHUjKyiu8COOQgato06lJ+tp+7hVfp4pRXLL58/ysBfF119p9qL8R/bPGC1cI7os0vIhFjquo8CRwMwIaQPS1v0jM3mp7G6xaxRVGfiZAFRYbW7Rn1VVkB3rvg1cT+z7yFKyXUvtI43cJnUJPj5RMCPpfzh8A5uDyB1mE0ZV/4oFgrVysfH2Q4ujZSu9lz/fH+U7yyjBHzu06pVx0gigl73MC20HVhvYQUDH4CqoRO7iLc5G7gUD0aSeOW1p5ME6tfSdHAIDXuCCvPuZKA+zGusW8SX3kVtgmbaTO7Xq3QIDAQAB",
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Alt+Shift+B",
+        "mac": "Option+Shift+B"
+      }
+    }
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'; frame-src http://127.0.0.1:*"
   }
 }

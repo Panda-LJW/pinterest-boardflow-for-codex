@@ -101,7 +101,7 @@ export class PanelDaemonClient {
       let spawnError: Error | undefined;
       let exitCode: number | null = null;
       try {
-        const child = spawn(process.execPath, [fileURLToPath(import.meta.url), "--panel-daemon"], {
+        const child = spawn(process.execPath, [fileURLToPath(new URL("./server.bundle.js", import.meta.url)), "--panel-daemon"], {
           // windowsHide: without it a detached service opens a console window on Windows.
           detached: true, stdio: ["ignore", log, log], env: process.env, windowsHide: true
         });

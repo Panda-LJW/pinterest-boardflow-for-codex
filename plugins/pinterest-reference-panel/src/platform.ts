@@ -1,3 +1,4 @@
+import type { ClipboardImage } from "./image-clipboard.js";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
@@ -44,7 +45,7 @@ export function runPowerShell(script: string, input = "", timeoutMs = 15_000, ma
     + "[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);";
   const encoded = Buffer.from(prelude + script, "utf16le").toString("base64");
   return new Promise<Buffer>((resolveRun, rejectRun) => {
-    const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {
+    const child = spawn("powershell.exe", ["-STA", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {
       stdio: ["pipe", "pipe", "ignore"], windowsHide: true
     });
     const chunks: Buffer[] = [];
@@ -76,6 +77,85 @@ export async function writeWindowsClipboard(text: string, timeoutMs: number) {
     text, timeoutMs, 16_384 * 2
   );
   return copied.toString("utf8");
+}
+
+// WPF uses the installed WIC codecs, including WebP/AVIF when available.
+const openWindowsFrame = `
+Add-Type -AssemblyName PresentationCore
+function Read-Frame([string]$path) {
+  $stream = [IO.File]::OpenRead($path)
+  try {
+    $decoder = [Windows.Media.Imaging.BitmapDecoder]::Create($stream, 'PreservePixelFormat', 'OnLoad')
+    return $decoder.Frames[0]
+  } finally { $stream.Dispose() }
+}
+`;
+
+export async function readWindowsImageDimensions(path: string) {
+  const result = await runPowerShell(openWindowsFrame + `
+    $frame = Read-Frame ([Console]::In.ReadToEnd())
+    [Console]::Write("$($frame.PixelWidth) $($frame.PixelHeight)")
+  `, path);
+  const [width, height] = result.toString("utf8").split(" ").map(Number);
+  if (!width || !height) throw new Error("Invalid image dimensions");
+  return { width, height };
+}
+
+export async function writeWindowsImageClipboard(image: ClipboardImage) {
+  const result = await runPowerShell(openWindowsFrame + `
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+    $request = [Console]::In.ReadToEnd() | ConvertFrom-Json
+    $files = [Collections.Specialized.StringCollection]::new()
+    $files.AddRange([string[]]$request.files)
+    $data = [Windows.Forms.DataObject]::new()
+    $data.SetFileDropList($files)
+    $bitmap = $request.bitmap
+    if ($bitmap) {
+      if ($bitmap.useSourceBytes) {
+        $encoded = [IO.MemoryStream]::new([IO.File]::ReadAllBytes($bitmap.sourcePath))
+      } else {
+        try { $frame = Read-Frame $bitmap.sourcePath }
+        catch { [Console]::Write("unsupported"); return }
+        if ($bitmap.maxEdge) {
+          $scale = $bitmap.maxEdge / [double][Math]::Max($frame.PixelWidth, $frame.PixelHeight)
+          $frame = [Windows.Media.Imaging.TransformedBitmap]::new($frame, [Windows.Media.ScaleTransform]::new($scale, $scale))
+        }
+        if ($bitmap.format -eq 'jpeg') {
+          $encoder = [Windows.Media.Imaging.JpegBitmapEncoder]::new()
+          $encoder.QualityLevel = 88
+        } else {
+          $encoder = [Windows.Media.Imaging.PngBitmapEncoder]::new()
+        }
+        $encoder.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($frame))
+        $encoded = [IO.MemoryStream]::new()
+        $encoder.Save($encoded)
+        $encoded.Position = 0
+      }
+      $drawing = [Drawing.Bitmap]::new($encoded)
+      $data.SetImage($drawing)
+      $encoded.Position = 0
+      $format = if ($bitmap.format -eq 'jpeg') { 'JFIF' } else { 'PNG' }
+      $data.SetData($format, $false, $encoded)
+    }
+    try {
+      [Windows.Forms.Clipboard]::SetDataObject($data, $true)
+      $check = [Windows.Forms.Clipboard]::GetFileDropList()
+      if ($check.Count -ne $files.Count) { throw 'File count changed' }
+      for ($i = 0; $i -lt $files.Count; $i++) {
+        if (![string]::Equals($files[$i], $check[$i], [StringComparison]::OrdinalIgnoreCase)) { throw 'File changed' }
+      }
+      if ($bitmap -and ![Windows.Forms.Clipboard]::ContainsImage()) { throw 'Missing image' }
+      [Console]::Write("copied")
+    } finally {
+      if ($drawing) { $drawing.Dispose() }
+      if ($encoded) { $encoded.Dispose() }
+    }
+  `, JSON.stringify(image), 30_000);
+  const status = result.toString("utf8");
+  if (status === "unsupported") return false;
+  if (status !== "copied") throw new Error("Clipboard verification failed");
+  return true;
 }
 
 /** Sends a file to the Windows Recycle Bin, where it can be restored. */

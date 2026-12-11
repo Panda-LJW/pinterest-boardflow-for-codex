@@ -89,7 +89,11 @@ test("search matches the complete library before pagination, normalizes text and
 test("HTTP references serve original bytes, protect mutations, keep paths private and isolate server cookies", async t => {
   const { inbox, references, assets, bytes } = await fixture(t);
   const copied = [];
-  const panel = await startLocalPanelServer({ inbox, references, clipboardWriter: async value => { copied.push(value); } });
+  let writeError;
+  const panel = await startLocalPanelServer({ inbox, references, clipboardWriter: async value => {
+    if (writeError) throw writeError;
+    copied.push(value);
+  } });
   const second = await startLocalPanelServer({ inbox, references });
   t.after(async () => { await panel.close(); await second.close(); });
   const id = references.create();
@@ -123,6 +127,28 @@ test("HTTP references serve original bytes, protect mutations, keep paths privat
   const copy = await (await call("/api/references/clipboard", { revision: 1 })).json();
   assert.equal(copy.count, 2);
   assert.deepEqual(copied, [(await Promise.all(originals.map(asset => realpath(asset.sourcePath)))).join(process.platform === "win32" ? "\r\n" : "\n")]);
+  const files = originals.map(asset => asset.sourcePath);
+  const imageCopy = await call("/api/references/clipboard", { revision: 1, format: "image" });
+  assert.deepEqual(await imageCopy.json(), { status: "copied", format: "image", count: 2, downscaled: false });
+  assert.deepEqual(copied.at(-1), { format: "image", files, bitmap: null });
+  const writesBefore = copied.length;
+  for (const [body, status] of [
+    [{ assetId: "../escape.png", format: "image" }, 400], [{ assetId: "f".repeat(24), format: "image" }, 404],
+    [{ assetId: ids[0], format: "image", path: files[0] }, 400], [{ assetId: ids[0], format: "bitmap" }, 400],
+    [{ assetId: ids[0], format: "image", original: "true" }, 400]
+  ]) {
+    assert.equal((await call("/api/clipboard", body)).status, status);
+  }
+  assert.equal((await call("/api/references/clipboard", { revision: 0, format: "image" })).status, 409);
+  assert.equal(copied.length, writesBefore);
+  const single = await call("/api/clipboard", { assetId: ids[0], format: "image", original: true });
+  assert.deepEqual(await single.json(), { status: "copied", format: "image", count: 1, downscaled: false });
+  assert.deepEqual(copied.at(-1), { format: "image", files: [files[0]],
+    bitmap: { sourcePath: files[0], format: "png", useSourceBytes: true, maxEdge: null } });
+  writeError = new Error(files[0]);
+  const failedCopy = await call("/api/clipboard", { assetId: ids[0], format: "image" });
+  assert.equal(failedCopy.status, 503);
+  assert.deepEqual(await failedCopy.json(), { error: "未能确认图片已写入剪贴板" });
   for (let index = 0; index < originals.length; index++) {
     const asset = originals[index];
     assert.deepEqual(await readFile(asset.sourcePath), bytes);

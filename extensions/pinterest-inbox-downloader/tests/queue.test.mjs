@@ -33,6 +33,7 @@ async function createHarness(fetchImpl, convertImpl = null, simulation = {}) {
   const runtime = {
     id: "pinterest-inbox-test",
     lastError: null,
+    onInstalled: { addListener() {} },
     onMessage: { addListener(listener) { onMessage = listener; } },
     sendMessage(message, callback) {
       if (message.type === "pinterestInboxConvertImage") {
@@ -54,6 +55,8 @@ async function createHarness(fetchImpl, convertImpl = null, simulation = {}) {
     importScripts() {},
     chrome: {
       runtime,
+      sidePanel: { async setPanelBehavior() {} },
+      contextMenus: { onClicked: { addListener() {} } },
       offscreen: {
         async hasDocument() { return true; },
         async createDocument() {}

@@ -369,3 +369,35 @@
 - 1440×900 竖图截图待 Claude 核对。当前沙箱阻止 Chromium 启动，沙箱外运行申请未获批，未取得实测亮度。
 - 回滚时只恢复这四处样式：弹窗本体使用原遮罩 rgba(12,12,12,.86) 和 16px 模糊，伪元素恢复透明，圆形控件和操作条描边分别恢复 12% 和 13%。
 - HASH `2643461fc97d`
+
+## 2026-12-11 复制图片与路径
+
+- 卡片、原图预览和参考篮增加图片与路径按钮。⌘C 或 Ctrl+C 复制图片，加 Shift 复制路径。问号菜单记住“始终原图”设置。
+- 两个复制接口沿用素材 ID、会话和参考篮版本校验，缺省仍复制路径。单张保留原文件引用并附位图，多张只写有序的原文件引用。超过 8 MiB 但最长边未超过 2048px 时，只转 JPEG，不放大，也不提示已缩小。
+- macOS 使用 AppKit 的 NSPasteboardItem，按需用 sips 转码，写完核对每个文件 URL。Windows 使用 STA PowerShell、WinForms DataObject 和 WPF 图像解码，写完核对 FileDropList 和单张位图。Windows 可解码的扩展格式取决于本机安装的 WIC 编解码器。[微软 WIC 文档](https://learn.microsoft.com/en-us/windows/win32/wic/-wic-about-windows-imaging-codec)
+- 改动位于插件内的 src/{image-clipboard,local-panel-server,platform,inbox,workspace,server}.ts、assets/local-panel.{html,css,js}、tests/{image-clipboard,local-panel-ui,references,windows}.test.mjs、dist/server.bundle.js 和 .codex-plugin/plugin.json。同步 README 快捷键说明，构建标记为 0.5.1+codex.202612111449。
+- 根目录 npm test 完成类型检查和构建，插件 65 项通过、14 项失败、5 项跳过。13 项为沙箱中的监听或 MCP 集成用例，另 1 项为新增的 Mac 系统剪贴板实测，沙箱内 generalPasteboard 返回 nil，沙箱外运行申请未成功。下载器单独运行 40/40 通过。额外在内存中运行 HTTP 参考篮用例，单图、整组、拒绝非法 ID 和路径错误脱敏断言通过。sips 将 2100px PNG 转为 1111×2048px JPEG。
+- 待 Claude 用工作区新版后台验收系统剪贴板与 Chrome 对话框粘贴、窄窗按钮和动效。Windows 原生用例待 Windows 环境运行。
+- 回滚时按本节文件范围还原此次修改，移除新增的 image-clipboard 源码和测试，恢复原构建标记后重建 bundle。保留此前的工作区改动。
+- HASH `c82c0530ae2c`
+
+## 2026-12-11 Chrome 参考栏与本机连接器
+
+- 目标：从网页旁打开本机素材库，在 AI 终端退出后继续挑图、复制和拖图。
+- 改动：扩展的 manifest、background、sidepanel 页面及测试；插件的 connector、panel-daemon、local-panel-server、看板资源及测试；两个 dist bundle、构建命令、Codex 构建标记、CI、两份 README 和 AGENTS.md。
+- 实现：扩展 0.6.0 使用固定 ID `oohnfleccdmfbggpnfdefgpbiabdhnke`。用 Web Locks 串行创建浏览器参考篮，Chrome 本地存储保存编号。连接器只接受 open/status，经已有控制通道启动或复用独立后台。工具栏、快捷键打开侧栏，下载面板显隐通过本地偏好同步。
+- 原图：侧栏卡片按需加载原图。拖动原生图片保留文件内容，同时写入 URL、HTML 和 DownloadURL。签名绑定已索引文件的版本，链接无法授权其他 API。iframe 完成带 Cookie 和令牌的读取后才显示，后台断开会自动重连一次。
+- 验证：TypeScript 检查及双 bundle 构建通过。扩展 44/44 通过。插件 71 项通过、5 项跳过、15 项失败，涉及沙箱禁止的 Unix socket、loopback 监听及 macOS 系统剪贴板。临时安装/卸载、宿主消息拆包、参考篮复用与重连模拟通过。真实临时 macOS 启动脚本已返回带长度前缀的 status 回复。内存传输验证原图响应与 243,795 字节源文件逐字节一致。真实 Chrome 安装目录和 Windows 注册表均未写入。
+- 待验收：沙箱外跑根目录 `npm test`。用侧栏打开、关闭 AI 后复查素材和参考篮，在 `extensions/pinterest-inbox-downloader/tests/drop.html` 比对原图 SHA-256，再测试网页对话框粘贴。Windows 安装和实际界面动效待真机核对。
+- 回滚：若已安装连接器，先运行其 `--uninstall`。将本轮源文件、资源、文档和两个 bundle 恢复到第一期提交 `c5c74a7` 对应版本，移除本轮新增文件后重新加载扩展。
+
+## 2026-12-11 参考栏单图投放桥
+
+- 修复参考栏把单张图片拖入网页时只传链接、网页不显示投放层的问题。Chrome 扩展升至 0.6.1，Codex 看板资源的缓存标记更新至 0.5.1+codex.202612111650。
+- 改动文件包括插件的 assets/local-panel.js、.codex-plugin/plugin.json 和看板 UI 测试，扩展的 manifest、background、sidepanel 页面、新增的 drop-bridge.js 与 drop-background.js、drop.html 和单元测试，以及两份 README 和 AGENTS.md。
+- 网页在悬停期间只能读取拖拽类型。卡片和预览用随机编号让扩展从发起拖拽的参考栏取得同名、同 MIME 占位文件的信息。后台预取连接器对应的签名原图，拒绝重定向。松手时核对拖拽 JSON，再分块交付原始字节。网页忽略 drop 时尝试向编辑区派发 paste，失败则提示复制。
+- 授权按钮申请可选的 HTTP/HTTPS 站点权限。授权后为新文档注册脚本并注入已打开的标签页，撤销时注销并移除现有监听。文件夹、链接和参考篮排序的拖拽不经过投放桥。
+- 验证结果为扩展 53/53 通过。根目录 npm test 完成类型检查和构建，插件 71 项通过、5 项跳过、15 项失败，涉及沙箱内的回环端口、后台连接和系统剪贴板。沙箱外重跑的审批请求失败。手动测试页脚本语法检查通过。
+- 待 Claude 和熊猫重载扩展与新版看板，在已打开的 ChatGPT 网页检查首次授权、原生投放层与附件。测试页可用同一张本地原图核对 SHA-256 并单独验证粘贴兜底。
+- 回滚时恢复本节所列文件到本轮修改前的版本，移除两个新增扩展脚本和对应的新增测试文件，再重新加载扩展与看板后台。
+- HASH `4ff0a2351bdc`

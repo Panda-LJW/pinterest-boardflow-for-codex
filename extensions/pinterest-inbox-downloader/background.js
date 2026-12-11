@@ -1,4 +1,4 @@
-importScripts("shared.js");
+importScripts("shared.js", "drop-background.js");
 
 const {
   buildDownloadFilename,
@@ -428,12 +428,16 @@ function cancelJob(jobId) {
   return publicJob(job);
 }
 
-chrome.action?.onClicked?.addListener((tab) => {
-  if (Number.isInteger(tab?.id) && /^https:\/\/([^/]+\.)?pinterest\.com\//.test(tab.url ?? "")) {
-    sendToTab(tab.id, { type: "pinterestInboxTogglePanel" });
-  } else {
-    chrome.tabs.create({ url: "https://www.pinterest.com/" });
-  }
+// The toolbar and _execute_action shortcut both use Chrome's native side-panel action.
+chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(console.error);
+const toggleMenu = "toggle-pinterest-download-panel";
+chrome.runtime.onInstalled.addListener(() => {
+  chrome.contextMenus.create({ id: toggleMenu, contexts: ["action"], title: "隐藏/显示 Pinterest 下载面板" });
+});
+chrome.contextMenus.onClicked.addListener(async info => {
+  if (info.menuItemId !== toggleMenu) return;
+  const { panelHidden } = await chrome.storage.local.get("panelHidden");
+  await chrome.storage.local.set({ panelHidden: !panelHidden });
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
