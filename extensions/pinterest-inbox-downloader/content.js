@@ -22,7 +22,7 @@
   const pinStates = new Map();
   const savedPins = new Set();
   const PIN_LABELS = { queued: "排队中", downloading: "下载中…", saved: "✓ 已保存", failed: "下载失败", history: "✓" };
-  const DEFAULT_STATUS = "图片保存到 下载 / PinterestInbox，Codex 或 Claude Code 运行时会自动收进素材库。";
+  const DEFAULT_STATUS = "";
 
   const root = document.createElement("div");
   root.id = "pinterest-inbox-extension-root";
@@ -35,7 +35,7 @@
       .panel{width:272px;contain:layout;max-width:calc(100vw - 16px);max-height:calc(100dvh - 24px);overflow-y:auto;padding:12px;border:1px solid var(--line);border-radius:16px;background:var(--paper);box-shadow:0 8px 32px #24252224;color:var(--ink);font-size:12px;line-height:1.5}
       .head,.identity,.head-actions,.selection-row,.progress-label,.setting-row{display:flex;align-items:center;justify-content:space-between;gap:8px}
       .head{cursor:grab;user-select:none;touch-action:none}.head.dragging{cursor:grabbing}
-      .identity{justify-content:flex-start;min-width:0}.identity>div{min-width:0}.mark{display:grid;place-items:center;width:28px;height:28px;flex:none;border-radius:50%;background:var(--red);color:#fff;font:700 17px Georgia}
+      .identity{justify-content:flex-start;min-width:0}.identity>div{min-width:0}.mark{display:block;width:30px;height:30px;flex:none;border-radius:8px;object-fit:contain}
       .title{font-weight:750;font-size:13px;letter-spacing:-.3px;white-space:nowrap}.sub{margin-top:1px;color:var(--muted);font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:130px;font-variant-numeric:tabular-nums}
       .head-actions{gap:4px;flex:none}button{font:inherit;font-weight:600;color:inherit;border:1px solid transparent;cursor:pointer;border-radius:9px;background:var(--soft);padding:8px;transition:background-color 150ms,transform 120ms,box-shadow 150ms}
       button:hover:not(:disabled){background:var(--line)}button:active:not(:disabled){transform:scale(.96)}button:disabled{opacity:.42;cursor:default}button:focus-visible{outline:2px solid var(--red);outline-offset:3px}
@@ -43,7 +43,7 @@
       .collapsed{width:auto;padding:6px 7px 6px 7px;border-radius:999px}.collapsed .power{display:none}.collapsed .collapse svg{transform:rotate(180deg)}.collapsed .head{cursor:pointer}
       .morphing{overflow:hidden!important;display:flex;flex-direction:column;align-items:flex-end;will-change:width,height}.morphing>.head{align-self:stretch;flex:none}.morphing>.body{flex:none}
       .body{padding-top:12px}.modes,.qualities{display:grid;gap:4px}.modes{grid-template-columns:1fr 1fr;padding:3px;border-radius:11px;background:var(--soft)}.modes button{padding:6px 5px;background:none;color:var(--muted);font-size:11px}.modes button.active{background:var(--surface);color:var(--ink);box-shadow:0 1px 4px #0000000b}
-      .hint{margin:7px 2px 10px;font-size:10.5px;color:var(--muted);line-height:1.6}
+      .status:empty{display:none}.hint:empty{height:0;margin:0 0 10px}.hint{margin:7px 2px 10px;font-size:10.5px;color:var(--muted);line-height:1.6}
       .setting-row{width:100%;padding:8px 10px;background:var(--surface);border-color:var(--line);font-size:11px;font-weight:500;text-align:left}.setting-row .value{margin-left:auto;font-weight:650}.setting-row svg{width:12px;flex:none;fill:none;stroke:currentColor;stroke-width:1.8;transition:transform 180ms}.setting-row[aria-expanded="true"] svg{transform:rotate(180deg)}
       .quality-panel{margin-top:6px}.qualities{grid-template-columns:repeat(3,1fr)}.qualities button{font-size:10px;padding:7px 3px;background:var(--surface);border-color:var(--line)}.qualities button.active{background:var(--tint);border-color:var(--red);color:var(--red)}
       .quality-detail{margin:6px 2px 0;color:var(--muted);font-size:10px}
@@ -57,10 +57,10 @@
       @media(prefers-color-scheme:dark){:host{--paper:#232421;--surface:#2b2d29;--ink:#eeeeea;--muted:#a2a69b;--line:#3f423a;--soft:#32352e;--red:#ff647e;--tint:#422930;color-scheme:dark}.stack .primary{color:#251b1d}}
     </style>
     <section class="panel" aria-label="Pinterest BoardFlow 下载器">
-      <div id="head" class="head" title="拖动移动面板，双击复位"><div class="identity"><span class="mark" aria-hidden="true">P</span><div><div class="title">Pinterest BoardFlow</div><div id="qualitySummary" class="sub">智能轻量 · 就绪</div></div></div><div class="head-actions"><button id="toggleEnabled" class="power" aria-pressed="true" aria-label="暂停 Pinterest BoardFlow 采集">暂停</button><button id="collapse" class="collapse" aria-label="收起面板" aria-expanded="true" aria-controls="body" title="收起面板"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 10 4-4 4 4"/></svg></button></div></div>
+      <div id="head" class="head" title="拖动移动面板，双击复位"><div class="identity"><img class="mark" alt="" aria-hidden="true" src="${chrome.runtime.getURL("icons/icon-128.png")}"><div><div class="title">Pinterest BoardFlow</div><div id="qualitySummary" class="sub">智能轻量 · 就绪</div></div></div><div class="head-actions"><button id="toggleEnabled" class="power" aria-pressed="true" aria-label="暂停 Pinterest BoardFlow 采集">暂停</button><button id="collapse" class="collapse" aria-label="收起面板" aria-expanded="true" aria-controls="body" title="收起面板"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 10 4-4 4 4"/></svg></button></div></div>
       <div id="body" class="body"><div id="controls">
-        <div class="modes" role="group" aria-label="图片选择方式"><button id="quick" class="active" aria-pressed="true">单张下载</button><button id="multi" aria-pressed="false">多选下载</button></div>
-        <p id="modeHint" class="hint">点一张存一张，可连续点击排队；⌘ / Ctrl 点击照常打开。</p>
+        <div class="modes" role="group" aria-label="图片选择方式"><button id="quick" class="active" aria-pressed="true" title="点图即存，⌘ / Ctrl 点击照常打开">单张下载</button><button id="multi" aria-pressed="false" title="点图勾选，选好后统一下载">多选下载</button></div>
+        <p id="modeHint" class="hint"></p>
         <button id="qualityToggle" class="setting-row" aria-expanded="false" aria-controls="qualityPanel"><span>保存质量</span><span id="qualityValue" class="value">智能轻量</span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></button>
         <div id="qualityPanel" class="quality-panel" hidden>
           <div class="qualities" role="group" aria-label="图片保存质量"><button data-quality="original">原图</button><button data-quality="high">JPEG 高清</button><button data-quality="light" class="active">智能轻量</button></div>
@@ -162,13 +162,11 @@
     quickButton.setAttribute("aria-pressed", String(mode === "quick"));
     multiButton.setAttribute("aria-pressed", String(mode === "multi"));
     toggleSection(selectionArea, mode === "multi");
-    shadow.getElementById("modeHint").textContent = mode === "quick"
-      ? "点一张存一张，可连续点击排队；⌘ / Ctrl 点击照常打开。" : "点击图片勾选，再点一次取消；选好后统一下载。";
     if (mode === "quick") {
       clearSelection();
-      setStatus("连续单击 Pin 即可加入队列，后台会逐张下载。");
+      setStatus("");
     } else {
-      setStatus("单击 Pin 进行勾选，然后点击“下载已选”。");
+      setStatus("");
     }
   }
 
@@ -771,7 +769,7 @@
     if (abortBoardScan || location.pathname !== originalPath) {
       qualitySummary.textContent = enabled ? "扫描已停止" : "采集已暂停";
       setStatus(location.pathname !== originalPath ? "页面已切换，整板扫描已停止，未开始下载。"
-        : enabled ? `已取消整板扫描；已发现 ${assets.size} 张，未开始下载。` : "采集已暂停，Pin 点击已恢复 Pinterest 原本行为。");
+        : enabled ? `已取消整板扫描；已发现 ${assets.size} 张，未开始下载。` : "");
       return;
     }
     let found = [...assets.values()];
@@ -841,7 +839,7 @@
     const jobId = currentJobId;
     setBusy(scanningBoard || Boolean(currentJobId));
     qualitySummary.textContent = "采集已暂停";
-    setStatus("采集已暂停，Pin 点击已恢复 Pinterest 原本行为。");
+    setStatus("");
     if (jobId) await cancelCurrentQueue();
   });
   cancelButton.addEventListener("click", async () => {
@@ -903,7 +901,7 @@
       if (value.cancelled) setStatus("正在取消，等待当前下载停止…");
     }
     if (submissionError) setStatus(`${value.pending ? `队列还有 ${value.pending} 张待处理。` : ""}${submissionError}`, "error");
-    if (!enabled) setStatus(value.done ? "采集已暂停，Pin 点击已恢复 Pinterest 原本行为。" : "采集已暂停，正在停止原下载任务…");
+    if (!enabled) setStatus(value.done ? "" : "正在停止…");
   }
 
   chrome.runtime.onMessage.addListener((message) => {

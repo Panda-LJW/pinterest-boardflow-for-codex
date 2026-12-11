@@ -64,5 +64,15 @@
   },
   "content_security_policy": {
     "extension_pages": "script-src 'self'; object-src 'self'; frame-src http://127.0.0.1:*"
-  }
+  },
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "icons/icon-128.png"
+      ],
+      "matches": [
+        "https://*.pinterest.com/*"
+      ]
+    }
+  ]
 }

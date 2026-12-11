@@ -27,7 +27,7 @@ function harness(send) {
     location:{href:'https://www.pinterest.com/test/board/',pathname:'/test/board/'},
     window:{scrollY:0,innerHeight:800,scrollTo(){}},
     document:{getElementById:()=>null,createElement:()=>node(),documentElement:node(),head:node(),body:node(),querySelectorAll:()=>[],addEventListener(){}},
-    chrome:{runtime:{id:'test-extension',lastError:null,onMessage:{addListener(listener){receive=listener;}},sendMessage(message,callback){requests.push(message);send(message,callback);}},storage:{local:{get(_keys,callback){storageCallback=callback;},set(){}}}}
+    chrome:{runtime:{id:'test-extension',lastError:null,getURL(path){return 'chrome-extension://test-extension/'+path;},onMessage:{addListener(listener){receive=listener;}},sendMessage(message,callback){requests.push(message);send(message,callback);}},storage:{local:{get(_keys,callback){storageCallback=callback;},set(){}}}}
   };
   runInNewContext(shared,context);
   runInNewContext(source.replace(/\}\)\(\);\s*$/,`globalThis.collector={selected,enqueueAssets,setQuality,root,pageStyle,pinStates,savedPins,getJob:()=>currentJobId};})();`),context);
@@ -172,7 +172,7 @@ test('pause cancels late-acknowledged submissions and prevents new clicks from e
  assert.equal(h.requests.length,2);await quick(h,'3');assert.equal(h.requests.length,2);
  replies.forEach(reply=>reply());await Promise.all(submissions);
  assert.equal(h.requests.filter(r=>r.type==='pinterestInboxCancel').length,2);
- assert.equal(h.getJob(),null);assert.match(h.nodes.get('status').textContent,/采集已暂停/);
+ assert.equal(h.getJob(),null);assert.equal(h.nodes.get('status').textContent,'');
 });
 
 test('a delayed enqueue acknowledgement cannot regress already-completed progress',async()=>{
