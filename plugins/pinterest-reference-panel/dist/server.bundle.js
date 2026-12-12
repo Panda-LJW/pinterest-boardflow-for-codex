@@ -37036,7 +37036,8 @@ var InboxService = class {
   reconcileIntervalMs;
   trashFile;
   assets = /* @__PURE__ */ new Map();
-  lastListing;
+  boards = null;
+  listings = /* @__PURE__ */ new Map();
   version = 0;
   watchers = [];
   reconcileTimer = null;
@@ -37258,7 +37259,7 @@ var InboxService = class {
     if (records.length !== this.assets.size || records.some((item) => this.assets.get(item.id) !== item)) {
       records.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
       this.assets = new Map(records.map((record2) => [record2.id, record2]));
-      this.version += 1;
+      this.invalidateListings();
     }
     this.refreshedAt = (/* @__PURE__ */ new Date()).toISOString();
   }
@@ -37284,7 +37285,7 @@ var InboxService = class {
     if (!asset) return null;
     await this.trashFile(asset.sourcePath);
     if (existsSync(asset.sourcePath)) throw new Error("\u539F\u56FE\u4ECD\u5728\u7D20\u6750\u5E93\u4E2D\uFF0C\u672A\u80FD\u79FB\u5230\u5E9F\u7EB8\u7BD3");
-    if (this.assets.delete(asset.id)) this.version += 1;
+    if (this.assets.delete(asset.id)) this.invalidateListings();
     await rm(join2(this.cacheRoot, `${asset.id}-${asset.signature}.jpg`), { force: true });
     return asset;
   }
@@ -37308,43 +37309,56 @@ var InboxService = class {
       refreshedAt: this.refreshedAt
     };
   }
-  buildBoards(records) {
-    const boardMap = /* @__PURE__ */ new Map();
-    for (const record2 of records) {
-      const items = boardMap.get(record2.boardId) ?? [];
-      items.push(record2);
-      boardMap.set(record2.boardId, items);
-    }
-    return [...boardMap.entries()].map(([id, items]) => ({
-      id,
-      title: items[0]?.boardTitle ?? humanizeSlug(id),
-      pinCount: items.length,
-      coverAssetIds: items.slice(0, 3).map((item) => item.id)
-    })).sort((left, right) => left.title.localeCompare(right.title));
+  invalidateListings() {
+    this.version += 1;
+    this.boards = null;
+    this.listings.clear();
   }
-  // Cache just the last view. Its cursor and page size do not affect filtering
-  // or ordering. Scan and trash both advance the version on a library change.
+  buildBoards() {
+    const byId = /* @__PURE__ */ new Map();
+    for (const { boardId, boardTitle, id } of this.assets.values()) {
+      let board = byId.get(boardId);
+      if (!board) {
+        board = { id: boardId, title: boardTitle, pinCount: 0, coverAssetIds: [] };
+        byId.set(boardId, board);
+      }
+      board.pinCount++;
+      if (board.coverAssetIds.length < 3) board.coverAssetIds.push(id);
+    }
+    return [...byId.values()].sort((left, right) => left.title.localeCompare(right.title));
+  }
+  // Side panel and standalone board often page through different results.
+  // Retain only two lists of references, sharing a single board summary.
   listing(options) {
-    const key = JSON.stringify([this.version, options.boardId, options.query, options.sort]);
-    if (this.lastListing?.key === key) return this.lastListing;
-    const records = [...this.assets.values()];
     const words = (options.query ?? "").normalize("NFKC").toLocaleLowerCase().trim().split(/\s+/).filter(Boolean);
-    const filteredRecords = records.filter((record2) => {
-      if (options.boardId && record2.boardId !== options.boardId) return false;
-      if (!words.length) return true;
-      const text = `${record2.title} ${record2.boardTitle} ${record2.pinId}`.normalize("NFKC").toLocaleLowerCase();
-      return words.every((word) => text.includes(word));
-    });
-    filteredRecords.sort((left, right) => {
+    const key = JSON.stringify([options.boardId, words, options.sort ?? "recent"]);
+    const cached2 = this.listings.get(key);
+    if (cached2) {
+      this.listings.delete(key);
+      this.listings.set(key, cached2);
+      return cached2;
+    }
+    const records = [];
+    for (const record2 of this.assets.values()) {
+      if (options.boardId && record2.boardId !== options.boardId) continue;
+      if (words.length) {
+        const text = `${record2.title} ${record2.boardTitle} ${record2.pinId}`.normalize("NFKC").toLocaleLowerCase();
+        if (!words.every((word) => text.includes(word))) continue;
+      }
+      records.push(record2);
+    }
+    records.sort((left, right) => {
       const order = options.sort === "title" ? titleOrder.compare(left.title, right.title) : options.sort === "oldest" ? left.updatedAt.localeCompare(right.updatedAt) : right.updatedAt.localeCompare(left.updatedAt);
       return order || left.id.localeCompare(right.id);
     });
-    this.lastListing = { key, records: filteredRecords, boards: this.buildBoards(records) };
-    return this.lastListing;
+    if (this.listings.size >= 2) this.listings.delete(this.listings.keys().next().value);
+    this.listings.set(key, records);
+    return records;
   }
   async getPublicPage(options = {}) {
     if (options.forceRescan) await this.scan();
-    const { records: filteredRecords, boards } = this.listing(options);
+    const filteredRecords = this.listing(options);
+    const boards = this.boards ??= this.buildBoards();
     const offset = Math.max(0, Number.parseInt(options.cursor ?? "0", 10) || 0);
     const limit = Math.max(1, Math.min(options.limit ?? 30, 30));
     const visible = filteredRecords.slice(offset, offset + limit);

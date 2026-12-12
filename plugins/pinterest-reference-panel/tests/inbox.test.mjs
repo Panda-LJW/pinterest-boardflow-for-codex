@@ -200,6 +200,42 @@ test("repeated pages reuse the same search, expose independent copies, and inval
   assert.equal((await inbox.getPublicPage({ query: "other" })).total, 0);
 });
 
+test("a side panel and a standalone view can page independently without rebuilding all boards", async t => {
+  const root = await mkdtemp(join(tmpdir(), "boardflow-two-views-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const inbox = new InboxService({ inboxRoot: root, cacheRoot: join(root, ".cache"), trashFile: path => unlink(path) });
+  const folder = join(root, "Series");
+  await mkdir(folder);
+  for (let i = 0; i < 37; i++) await writeFile(join(folder, "构图_" + i + "__pin-" + i + ".png"), "test");
+  await writeFile(join(root, "Another.png"), "test");
+  await inbox.scan();
+  const boards = t.mock.method(inbox, "buildBoards");
+  const listing = t.mock.method(inbox, "listing");
+  const byTitle = { sort: "title", query: "构图 ＳＥＲＩＥＳ" };
+  const first = await inbox.getPublicPage(byTitle);
+  const recent = await inbox.getPublicPage();
+  const second = await inbox.getPublicPage({ ...byTitle, cursor: first.nextCursor, query: " 构图   Series " });
+  assert.deepEqual(second.assets.map(a => a.pinId), ["30", "31", "32", "33", "34", "35", "36"]);
+  assert.equal(first.total, 37);
+  assert.equal(recent.total, 38);
+  assert.equal(first.boards.find(b => b.id === "Series").coverAssetIds.length, 3);
+  assert.equal(boards.mock.callCount(), 1);
+  const calls = listing.mock.calls;
+  assert.equal(calls[0].result, calls[2].result);
+  // The third view evicts the unused one, leaving the most recently paged view.
+  await inbox.getPublicPage({ sort: "oldest" });
+  await inbox.getPublicPage(byTitle);
+  await inbox.getPublicPage();
+  assert.equal(calls[0].result, listing.mock.calls[4].result);
+  assert.notEqual(calls[1].result, listing.mock.calls[5].result);
+  for (let i = 0; i < 25; i++) await inbox.getPublicPage({ query: String(i) });
+  assert.equal(boards.mock.callCount(), 1);
+  await inbox.trashAsset(first.assets[0].id);
+  assert.equal((await inbox.getPublicPage()).total, 37);
+  assert.equal((await inbox.getPublicPage(byTitle)).assets[0].pinId, "1");
+  assert.equal(boards.mock.callCount(), 2);
+});
+
 test("forceRescan refreshes the long-term index without draining Downloads", async (context) => {
   const root = await mkdtemp(join(tmpdir(), "pinterest-readonly-rescan-test-"));
   const inboxRoot = join(root, "Pictures", "PinterestInbox");

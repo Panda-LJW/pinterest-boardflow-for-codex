@@ -313,7 +313,8 @@ export class InboxService {
   private readonly reconcileIntervalMs: number;
   private readonly trashFile: TrashWriter;
   private assets = new Map<string, InboxAsset>();
-  private lastListing?: { key: string; records: InboxAsset[]; boards: InboxBoard[] };
+  private boards: InboxBoard[] | null = null;
+  private readonly listings = new Map<string, InboxAsset[]>();
   private version = 0;
   private watchers: FSWatcher[] = [];
   private reconcileTimer: NodeJS.Timeout | null = null;
@@ -543,7 +544,7 @@ export class InboxService {
     if (records.length !== this.assets.size || records.some(item => this.assets.get(item.id) !== item)) {
       records.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
       this.assets = new Map(records.map(record => [record.id, record]));
-      this.version += 1;
+      this.invalidateListings();
     }
     this.refreshedAt = new Date().toISOString();
   }
@@ -572,7 +573,7 @@ export class InboxService {
     if (!asset) return null;
     await this.trashFile(asset.sourcePath);
     if (existsSync(asset.sourcePath)) throw new Error("原图仍在素材库中，未能移到废纸篓");
-    if (this.assets.delete(asset.id)) this.version += 1;
+    if (this.assets.delete(asset.id)) this.invalidateListings();
     await rm(join(this.cacheRoot, `${asset.id}-${asset.signature}.jpg`), { force: true });
     return asset;
   }
@@ -601,47 +602,61 @@ export class InboxService {
     };
   }
 
-  private buildBoards(records: InboxAsset[]) {
-    const boardMap = new Map<string, InboxAsset[]>();
-    for (const record of records) {
-      const items = boardMap.get(record.boardId) ?? [];
-      items.push(record);
-      boardMap.set(record.boardId, items);
-    }
-    return [...boardMap.entries()].map(([id, items]) => ({
-      id,
-      title: items[0]?.boardTitle ?? humanizeSlug(id),
-      pinCount: items.length,
-      coverAssetIds: items.slice(0, 3).map((item) => item.id)
-    })).sort((left, right) => left.title.localeCompare(right.title));
+  private invalidateListings() {
+    this.version += 1;
+    this.boards = null;
+    this.listings.clear();
   }
 
-  // Cache just the last view. Its cursor and page size do not affect filtering
-  // or ordering. Scan and trash both advance the version on a library change.
+  private buildBoards() {
+    const byId = new Map<string, InboxBoard>();
+    for (const { boardId, boardTitle, id } of this.assets.values()) {
+      let board = byId.get(boardId);
+      if (!board) {
+        board = { id: boardId, title: boardTitle, pinCount: 0, coverAssetIds: [] };
+        byId.set(boardId, board);
+      }
+      board.pinCount++;
+      if (board.coverAssetIds.length < 3) board.coverAssetIds.push(id);
+    }
+    return [...byId.values()].sort((left, right) => left.title.localeCompare(right.title));
+  }
+
+  // Side panel and standalone board often page through different results.
+  // Retain only two lists of references, sharing a single board summary.
   private listing(options: InboxListOptions) {
-    const key = JSON.stringify([this.version, options.boardId, options.query, options.sort]);
-    if (this.lastListing?.key === key) return this.lastListing;
-    const records = [...this.assets.values()];
     const words = (options.query ?? "").normalize("NFKC").toLocaleLowerCase().trim().split(/\s+/).filter(Boolean);
-    const filteredRecords = records.filter(record => {
-      if (options.boardId && record.boardId !== options.boardId) return false;
-      if (!words.length) return true;
-      const text = `${record.title} ${record.boardTitle} ${record.pinId}`.normalize("NFKC").toLocaleLowerCase();
-      return words.every(word => text.includes(word));
-    });
-    filteredRecords.sort((left, right) => {
+    const key = JSON.stringify([options.boardId, words, options.sort ?? "recent"]);
+    const cached = this.listings.get(key);
+    if (cached) {
+      this.listings.delete(key);
+      this.listings.set(key, cached);
+      return cached;
+    }
+    const records: InboxAsset[] = [];
+    for (const record of this.assets.values()) {
+      if (options.boardId && record.boardId !== options.boardId) continue;
+      if (words.length) {
+        const text = `${record.title} ${record.boardTitle} ${record.pinId}`.normalize("NFKC").toLocaleLowerCase();
+        if (!words.every(word => text.includes(word))) continue;
+      }
+      records.push(record);
+    }
+    records.sort((left, right) => {
       const order = options.sort === "title" ? titleOrder.compare(left.title, right.title)
         : options.sort === "oldest" ? left.updatedAt.localeCompare(right.updatedAt)
           : right.updatedAt.localeCompare(left.updatedAt);
       return order || left.id.localeCompare(right.id);
     });
-    this.lastListing = { key, records: filteredRecords, boards: this.buildBoards(records) };
-    return this.lastListing;
+    if (this.listings.size >= 2) this.listings.delete(this.listings.keys().next().value!);
+    this.listings.set(key, records);
+    return records;
   }
 
   async getPublicPage(options: InboxListOptions = {}): Promise<InboxPage> {
     if (options.forceRescan) await this.scan();
-    const { records: filteredRecords, boards } = this.listing(options);
+    const filteredRecords = this.listing(options);
+    const boards = this.boards ??= this.buildBoards();
     const offset = Math.max(0, Number.parseInt(options.cursor ?? "0", 10) || 0);
     const limit = Math.max(1, Math.min(options.limit ?? 30, 30));
     const visible = filteredRecords.slice(offset, offset + limit);

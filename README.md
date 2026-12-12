@@ -241,6 +241,7 @@ Codex 会尽量在右侧内嵌浏览器打开；如果只是排队没显示，�
 ```bash
 npm run check   # 类型检查
 npm test        # 构建插件，并运行插件与下载器的全部测试
+node scripts/benchmark-inbox.mjs  # 构建后用 1 万个临时文件测索引、搜索和交替翻页
 ```
 
 | 目录 | 内容 |
