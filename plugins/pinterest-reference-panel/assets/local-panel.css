@@ -100,6 +100,7 @@ button:focus-visible,summary:focus-visible,input:focus-visible,select:focus-visi
   display:grid;
   place-items:center;
   flex:0 0 32px;
+  width:32px;
   height:32px;
   border-radius:50%;
   background:var(--accent);
@@ -116,6 +117,7 @@ button:focus-visible,summary:focus-visible,input:focus-visible,select:focus-visi
   margin:3px 0 0;
   color:var(--muted);
   font-size:11px;
+  text-wrap:balance;
   letter-spacing:.2px
 }
 .toolbar {
@@ -435,18 +437,19 @@ select:hover {
 .thumb-frame img.is-loaded {
   opacity:1
 }
-.thumb-frame:has(img.is-loaded) {
-  min-height:0
-}
-.thumb-frame:has(img[data-thumbnail-state=waiting]),.thumb-frame:has(img[data-thumbnail-state=pending]),.thumb-frame:has(img[data-thumbnail-state=loading]) {
+.thumb-frame:has(img) {
   aspect-ratio:4/5
 }
 .thumb-frame:has(img.is-loaded) {
+  min-height:0;
   aspect-ratio:auto
 }
 .thumb-frame.has-ratio,.thumb-frame.has-ratio:has(img) {
   min-height:0;
-  aspect-ratio:var(--thumb-ratio)
+  aspect-ratio:var(--thumb-ratio);
+  /* Only defer frames whose layout does not depend on their children.
+     The preload observer watches this box, not a skipped descendant. */
+  content-visibility:auto
 }
 .thumb-frame.has-ratio .preview-trigger,.thumb-frame.has-ratio img {
   height:100%
@@ -466,12 +469,17 @@ select:hover {
   font-size:11px;
   color:var(--muted)
 }
-.thumb-skeleton {
-  position:absolute;
-  inset:0;
-  background:linear-gradient(100deg,transparent 25%,#ffffff6b 48%,transparent 70%);
-  background-size:200% 100%;
-  animation:shimmer 1.7s infinite
+/* Cards outside the preload range keep their static frame. Only an active
+   request gets a moving highlight, and only after a short decode delay. */
+@media(prefers-reduced-motion:no-preference) {
+  .preview-trigger img:is([data-thumbnail-state=loading],[src]):not(.is-loaded) + .thumb-skeleton {
+    position:absolute;
+    inset:0;
+    pointer-events:none;
+    background:linear-gradient(100deg,transparent 10%,var(--shine,#ffffff6b) 50%,transparent 90%);
+    transform:translateX(-100%);
+    animation:shimmer 1.5s ease-in-out 120ms 2 backwards
+  }
 }
 .pin-card.is-selected .thumb-frame {
   outline:3px solid var(--ink);
@@ -876,13 +884,7 @@ select:hover {
 }
 .reference-tray {
   position:fixed;
-  left:0;
-  right:0;
-  bottom:0;
-  z-index:40;
-  padding:13px 16px calc(12px + env(safe-area-inset-bottom));
-  background:var(--surface);
-  box-shadow:0 -2px 14px #00000014
+  z-index:40
 }
 .tray-header {
   justify-content:space-between;
@@ -1072,24 +1074,39 @@ select:hover {
   stroke-linejoin:round
 }
 .preview-stage {
+  position:relative;
   container-type:size;
   display:grid;
   place-items:center;
   margin-inline:var(--preview-gutter);
   min-height:0
 }
-.preview-stage>img {
+.preview-stage>:is(img,canvas) {
   /* Fit the image box itself so its corners, shadow and zoom follow the pixels. */
   width:min(100cqw,calc(100cqh * var(--preview-ratio)));
   height:auto;
   object-fit:contain;
   border-radius:14px;
   box-shadow:0 6px 24px rgb(0 0 0 / 32%);
-  cursor:zoom-in;
   user-select:none;
   -webkit-user-drag:none
 }
-.preview-stage.is-zoomed {
+.preview-stage>img {
+  cursor:zoom-in
+}
+#previewPlaceholder {
+  pointer-events:none
+}
+#previewPlaceholder:not([hidden]) ~ #previewMessage {
+  position:absolute;
+  bottom:12px;
+  padding:6px 12px;
+  border-radius:99px;
+  color:#fff;
+  background:#111a;
+  animation-delay:400ms
+}
+.preview-stage:is(.is-zoomed,.is-unzooming) {
   overflow:hidden
 }
 .preview-stage.is-zoomed>img {
@@ -1228,9 +1245,8 @@ select:hover {
   color:white
 }
 @keyframes shimmer {
-  to {
-    background-position:-200% 0
-  }
+  from { transform:translateX(-100%) }
+  to { transform:translateX(100%) }
 }
 @keyframes material-enter {
   from { opacity:0; transform:translateY(8px) }
@@ -1254,6 +1270,8 @@ select:hover {
     right:0;
     bottom:0;
     z-index:2;
+    content-visibility:auto;
+    contain-intrinsic-block-size:auto 52px;
     align-items:flex-end;
     gap:8px;
     padding:10px;
@@ -1328,10 +1346,6 @@ select:hover {
     grid-template-columns:repeat(3,minmax(0,1fr));
     gap:20px 18px
   }
-  .reference-tray {
-    padding-left:24px;
-    padding-right:24px
-  }
   .browse-tools {
     max-width:720px
   }
@@ -1396,6 +1410,18 @@ select:hover {
   :root {
     --masonry-columns:1
   }
+  .toolbar .icon-button {
+    width:32px
+  }
+  .toolbar .exit-delete {
+    padding-inline:6px
+  }
+  [data-sidepanel-parent] .tabs {
+    gap:2px
+  }
+  [data-sidepanel-parent] .tab {
+    padding-inline:7px
+  }
   .boards-grid {
     grid-template-columns:1fr
   }
@@ -1408,9 +1434,6 @@ select:hover {
   .navigation-row {
     align-items:flex-start;
     flex-direction:column
-  }
-  .reference-tray {
-    padding:10px
   }
   .tray-header {
     gap:4px
@@ -1456,8 +1479,7 @@ select:hover {
     color:#111
   }
   .thumb-skeleton {
-    background:linear-gradient(100deg,transparent 25%,#ffffff0a 48%,transparent 70%);
-    background-size:200% 100%
+    --shine:#ffffff0a
   }
   .toast.is-error {
     color:#1b1c1c
@@ -1604,28 +1626,41 @@ select:hover {
   }
 }
 /* Reference dock: a floating glass capsule that sizes to its content. */
-.reference-tray,.reference-tray.is-empty {
+.reference-tray {
   left:50%;
   right:auto;
   bottom:calc(16px + env(safe-area-inset-bottom));
   transform:translateX(-50%);
-  display:flex;
-  align-items:center;
-  justify-content:center;
-  gap:12px;
   width:max-content;
   max-width:min(760px,calc(100vw - 24px));
-  overflow:hidden;
-  padding:8px 8px 8px 10px;
-  border-radius:24px;
-  background:color-mix(in srgb,var(--surface) 78%,transparent);
+  border-radius:24px
+}
+.reference-tray.is-empty {
+  border-radius:999px
+}
+#trayGlass {
+  position:absolute;
+  inset:0;
+  z-index:-1;
+  pointer-events:none;
+  transform-origin:center bottom;
+  border-radius:inherit;
+  background:color-mix(in srgb,var(--surface) 86%,transparent);
   backdrop-filter:blur(22px) saturate(1.8);
   -webkit-backdrop-filter:blur(22px) saturate(1.8);
   box-shadow:0 10px 40px #0000002e,0 0 0 1px color-mix(in srgb,var(--ink) 8%,transparent)
 }
-.reference-tray.is-empty {
-  padding:8px 16px;
-  border-radius:999px
+.tray-content {
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  gap:12px;
+  overflow:hidden;
+  border-radius:inherit;
+  padding:8px 8px 8px 10px
+}
+.reference-tray.is-empty .tray-content {
+  padding:8px 16px
 }
 .reference-tray .selection-list {
   flex:0 1 auto;
@@ -1665,12 +1700,15 @@ select:hover {
 }
 .reference-tray.is-empty .tray-info {
   display:flex;
+  flex-shrink:1;
   align-items:center;
   gap:10px
 }
 .reference-tray.is-empty .selection-hint {
   margin:0;
-  font-size:12px
+  font-size:12px;
+  white-space:normal;
+  text-wrap:balance
 }
 .reference-tray.is-empty .tray-actions,.reference-tray.is-empty .selection-status {
   display:none
@@ -1745,7 +1783,7 @@ select:hover {
   transform:scale(.7);
   transition:opacity 160ms ease,transform 200ms var(--spring)
 }
-.selection-item:hover .selection-remove,.selection-item:focus-within .selection-remove {
+:is(.selection-item,.stack-item):is(:hover,:focus-within) .selection-remove {
   opacity:1;
   transform:scale(1)
 }
@@ -1878,8 +1916,9 @@ kbd {
 .original-setting input:checked::before {
   transform:translateX(12px)
 }
-@media(max-width:400px) {
-  .reference-tray:not(.is-empty) {
+/* Reserve enough space to see at least one complete tile. */
+@media(max-width:480px) {
+  .reference-tray:not(.is-empty) .tray-content {
     flex-wrap:wrap;
     justify-content:space-between;
     gap:4px 8px
@@ -1990,7 +2029,6 @@ kbd {
 [data-sidepanel-parent] .navigation-row { grid-area: 1 / 1; margin: 0; }
 [data-sidepanel-parent] .title-row { grid-area: 1 / 2; }
 [data-sidepanel-parent] .browse-tools { grid-column: 1 / -1; margin: 0; }
-[data-sidepanel-parent] .thumb-skeleton { pointer-events: none; }
 [data-sidepanel-parent] .preview-stage:not(.is-zoomed) > img { -webkit-user-drag: auto; }
 @media (max-width: 440px) {
   [data-sidepanel-parent] .watcher-summary { display: none; }

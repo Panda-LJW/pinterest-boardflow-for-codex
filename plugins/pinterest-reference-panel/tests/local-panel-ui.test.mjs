@@ -9,6 +9,7 @@ const source = await readFile(new URL("../assets/local-panel.js", import.meta.ur
 // Only the DOM surface used at startup; browser checks cover the rendered cards.
 function node() {
   const listeners = new Map();
+  const attrs = new Map();
   return {
     dataset: {},
     classList: { toggle() {}, add() {}, remove() {} },
@@ -17,11 +18,13 @@ function node() {
       listeners.get(type).push(fn);
     },
     fire(type, event = {}) { for (const fn of listeners.get(type) ?? []) fn({ currentTarget: this, ...event }); },
-    setAttribute() {}, append() {}, replaceChildren() {}, querySelectorAll() { return []; }
+    setAttribute(key, value) { attrs.set(key, value); },
+    getAttribute(key) { return attrs.get(key) ?? null; },
+    append() {}, replaceChildren() {}, querySelectorAll() { return []; }
   };
 }
 
-function createHarness(fetch, localStorage, sidepanelParent = "", IntersectionObserver) {
+function createHarness(fetch, localStorage, sidepanelParent = "", IntersectionObserver, sentinel) {
   const nodes = new Map();
   const timers = new Map();
   let timerId = 0;
@@ -37,6 +40,7 @@ function createHarness(fetch, localStorage, sidepanelParent = "", IntersectionOb
       ...node(), documentElement: { dataset: { sidepanelParent } },
       querySelector(selector) {
         if (!nodes.has(selector)) nodes.set(selector, node());
+        if (selector === "#loadMoreButton") nodes.get(selector).parentElement = sentinel;
         return nodes.get(selector);
       },
       createElement: node
@@ -44,10 +48,10 @@ function createHarness(fetch, localStorage, sidepanelParent = "", IntersectionOb
     window: { location: { origin: "http://127.0.0.1:4567" }, parent: { postMessage() {} }, addEventListener() {} }
   };
   // Keep request, paging, refresh, and toast behavior intact; isolate layout work.
-  runInNewContext(`${source}\nrenderContent = () => {}; updateChrome = () => {}; renderSelection = () => {}; updateSelectionStatus = () => {};
+  runInNewContext(`${source}\nrenderContent = () => {}; updateChrome = () => {}; renderSelection = () => {}; updateSelectionStatus = () => {}; renderDeleteStack = () => {};
     openPreview = asset => { state.previewAsset = asset; updatePreviewControls(); };
     globalThis.panel = { pinOriginal, writeOriginalDrag, api, loadPage, refreshNow, pollStatus, thumbnailUrl, readingPosition, navigatePreview,
-      mutateSelection, copyAsset, copySelection, state };`, context);
+      gridReadingPosition, syncPinNumbers, samePinSource, applySelection, mutateSelection, copyAsset, copySelection, state };`, context);
   return { ...context.panel, nodes, timers, document: context.document, window: context.window };
 }
 
@@ -127,6 +131,51 @@ for (const trigger of ["pollStatus", "refreshNow", "loadPage"]) {
   });
 }
 
+test("an intersecting page boundary loads once without an extra layout read", async () => {
+  let notify;
+  class Observer {
+    constructor(callback, options) {
+      if (options.rootMargin.includes("150%")) notify = callback;
+    }
+  }
+  const sentinel = { getBoundingClientRect: () => assert.fail("the observer already supplied the boundary") };
+  const cursors = [];
+  const h = createHarness(async path => {
+    const cursor = new URL(path, "http://localhost").searchParams.get("cursor");
+    cursors.push(cursor);
+    return Response.json({ page: { ...emptyPage, nextCursor: cursor ? null : "30" } });
+  }, undefined, "", Observer, sentinel);
+  h.window.innerHeight = 800;
+  await h.loadPage({ reset: true });
+  const edge = { isIntersecting: true, boundingClientRect: { top: 2000 } };
+  notify([edge, { isIntersecting: false }]);
+  assert.deepEqual(cursors, [null]);
+  notify([edge]);
+  notify([edge]);
+  await setImmediate();
+  notify([edge]);
+  assert.deepEqual(cursors, [null, "30"]);
+});
+
+test("a bottom notification during search debounce cannot use the previous cursor", async () => {
+  const h = libraryHarness();
+  await h.loadPage({ reset: true });
+  const input = h.nodes.get("#searchInput");
+  input.value = "new query";
+  input.fire("input");
+  await h.loadPage();
+  assert.equal(h.library.reads.length, 1);
+  assert.equal(h.state.assets.length, 30);
+  h.library.ids = ["new"];
+  h.timers.get(h.state.searchTimer).callback();
+  await setImmediate();
+  assert.equal(h.library.reads.length, 2);
+  assert.equal(h.library.reads.at(-1).has("cursor"), false);
+  await h.loadPage();
+  assert.equal(h.library.reads.length, 2, "a late notification at the end must not append page one");
+  assert.deepEqual(Array.from(h.state.assets, item => item.id), ["new"]);
+});
+
 test("preview stays navigable when a new batch shifts the last visible pin into the next page", async () => {
   for (const count of [1, 30, 42]) {
     const h = libraryHarness(true);
@@ -166,6 +215,97 @@ test("the preview and drag source reconnect to the same file even if the restart
   image.src = "/originals/previous";
   await h.loadPage({ reset: true });
   assert.equal(image.src, "/originals/previous", "do not silently replace the preview with a modified file");
+  assert.equal(h.nodes.get("#previewDelete").disabled, true);
+  assert.equal(h.nodes.get("#previewCopy").disabled, true);
+  assert.equal(image.onpointerdown, null);
+  let prevented = false;
+  image.ondragstart({ preventDefault: () => { prevented = true; } });
+  assert.ok(prevented, "an old preview must not drag a replaced original");
+});
+
+test("a new side-panel signature invalidates the card even with identical visible metadata", () => {
+  const h = libraryHarness(true);
+  const asset = { id: "same", size: 23, updatedAt: "same", width: 320, height: 240, original: { url: "/a" } };
+  assert.ok(h.samePinSource(asset, { ...asset, original: { url: "/a" } }));
+  assert.ok(!h.samePinSource(asset, { ...asset, original: { url: "/b" } }));
+  assert.ok(!h.samePinSource(asset, { ...asset, height: 220 }));
+});
+
+test("an old first page arriving after a server restart cannot restore an expired drag link", async () => {
+  const renewed = "n".repeat(32);
+  const page = url => ({ ...emptyPage, assets: [{ id: "a", original: { url } }], total: 1 });
+  let finishOld, inboxReads = 0;
+  const h = createHarness(async (path, options) => {
+    if (path.startsWith("/?ref=")) return new Response(`<meta name="pinterest-panel-token" content="${renewed}">`);
+    if (path.startsWith("/api/inbox")) {
+      inboxReads++;
+      if (inboxReads === 1) return { ok: true, json: () => new Promise(resolve => {
+        finishOld = () => resolve({ page: page("/old") });
+      }) };
+      return Response.json({ page: page("/new") });
+    }
+    if (options.headers.get("X-Pinterest-Panel-Token") !== renewed) return new Response(null, { status: 401 });
+    return Response.json({ unchanged: true, version: 1 });
+  }, undefined, "chrome-extension://test");
+  h.state.version = 1;
+  const pending = h.loadPage({ reset: true });
+  await setImmediate();
+  await h.pollStatus();
+  assert.equal(h.state.version, null);
+  finishOld();
+  await pending;
+  assert.equal(inboxReads, 2);
+  assert.equal(h.state.assets[0].original.url, "/new");
+  assert.equal(h.state.pageLoading, false);
+});
+
+test("a file that disappears from the loaded range disarms only the affected delete picks and stale preview", async () => {
+  const h = libraryHarness();
+  await h.loadPage({ reset: true });
+  h.state.deletePicks = [h.state.assets[0], h.state.assets[2], h.state.assets[3]];
+  h.state.previewAsset = h.state.assets[0];
+  h.state.bulkArmed = true;
+  h.state.trashArmedId = h.state.previewAsset.id;
+  h.library.ids.push(h.library.ids.shift());
+  h.library.version++;
+  await h.pollStatus();
+  assert.ok(h.state.previewStale);
+  assert.equal(h.state.trashArmedId, null);
+  assert.equal(h.state.bulkArmed, false);
+  assert.deepEqual(Array.from(h.state.deletePicks, item => item.id), ["2", "3"]);
+  assert.equal(h.nodes.get("#previewDelete").disabled, true);
+});
+
+test("a replacement at the same path cancels its pick before a pending deletion can be confirmed", async () => {
+  let asset = { id: "a", size: 30, updatedAt: "then" };
+  const h = createHarness(async () => Response.json({ page: {
+    ...emptyPage, total: 1, assets: [asset], version: asset.size
+  } }));
+  await h.loadPage({ reset: true });
+  h.state.deletePicks = [h.state.assets[0]];
+  h.state.bulkArmed = true;
+  await h.loadPage({ reset: true });
+  assert.equal(h.state.bulkArmed, true, "unchanged pins keep their confirmation");
+  asset = { ...asset, size: 39, updatedAt: "now" };
+  await h.loadPage({ reset: true });
+  assert.equal(h.state.deletePicks.length, 0);
+  assert.equal(h.state.bulkArmed, false);
+});
+
+test("a filtered-out tray preview cannot act on a changed or reselected file", async () => {
+  for (const replacement of [{ status: "changed" }, { status: "ready", size: 39 }]) {
+    const requests = [];
+    const h = createHarness(async path => { requests.push(path); return Response.json({}); });
+    const entry = { id: "a", size: 30, updatedAt: "then", status: "ready" };
+    h.state.previewAsset = entry;
+    h.state.selection = { revision: 1, entries: [entry] };
+    h.applySelection({ revision: 2, entries: [{ ...entry, ...replacement }] });
+    assert.ok(h.state.previewStale);
+    await h.copyAsset(entry);
+    h.nodes.get("#previewDelete").fire("click");
+    h.nodes.get("#previewDelete").fire("click");
+    assert.deepEqual(requests, []);
+  }
 });
 
 test("an index change partway through a refresh cannot mix pages or collapse the previous view", async () => {
@@ -214,6 +354,61 @@ test("the anchor is the surviving card closest to the center, except at the very
   assert.equal(h.readingPosition(cards).id, "2");
   assert.equal(h.readingPosition(cards, new Set(["1", "3"])).id, "1");
   assert.equal(h.readingPosition(cards, new Set()), null);
+});
+
+test("a deep reading anchor checks neighboring centers in each column, including after a deletion", () => {
+  const h = libraryHarness();
+  h.window.scrollY = 12458;
+  h.window.innerHeight = 700;
+  let reads = 0;
+  const columns = [0, 39, 77].map((offset, j) => {
+    let top = -h.window.scrollY + offset;
+    return { children: Array.from({ length: 300 }, (_, i) => {
+      const rect = { top, bottom: top + 80 + (i * (j + 5) % 170) };
+      top = rect.bottom + 8;
+      return { dataset: { key: j + "-" + i }, getBoundingClientRect() { reads++; return rect; } };
+    }) };
+  });
+  const cards = columns.flatMap(column => column.children);
+  const keep = new Set(cards.map(card => card.dataset.key));
+  h.nodes.get("#content").firstElementChild = { children: columns, cardsById: new Map(cards.map(card => [card.dataset.key, card])) };
+  for (let i = 0; i < 9; i++) {
+    const expected = h.readingPosition(cards, keep);
+    reads = 0;
+    assert.deepEqual(h.gridReadingPosition(keep), expected);
+    assert.ok(reads < 40, "reading position must not measure every pin");
+    keep.delete(expected.id);
+  }
+  assert.equal(h.gridReadingPosition(new Set()), null);
+  h.window.scrollY = 0;
+  assert.equal(h.gridReadingPosition(), null);
+});
+
+test("only changed numbers repaint on reorder, removal and repeat, with independent delete picks", () => {
+  const h = libraryHarness();
+  const grid = {
+    cardsById: new Map(["a", "b", "c", "d"].map(id => [id, { id }])),
+    selectionIds: [], pickIds: [], canSelect: true
+  };
+  h.nodes.get("#content").firstElementChild = grid;
+  h.state.selection = { entries: [] };
+  const updated = (ids, field = "selectionIds") => {
+    const seen = [];
+    h.syncPinNumbers(field, ids.map(id => ({ id })), card => seen.push(card.id));
+    return seen.sort();
+  };
+  assert.deepEqual(updated(["a", "b", "c"]), ["a", "b", "c"]);
+  assert.deepEqual(updated(["b", "a", "c"]), ["a", "b"]);
+  assert.deepEqual(updated(["b", "a", "c"]), []);
+  assert.deepEqual(updated(["b", "c"]), ["a", "c"]);
+  assert.deepEqual(updated(["a", "absent"], "pickIds"), ["a"]);
+  assert.deepEqual(updated(["b", "c"]), []);
+  h.state.selectionError = "unavailable";
+  assert.deepEqual(updated(["b", "c"]), ["a", "b", "c", "d"]);
+  assert.deepEqual(updated(["b", "c"]), []);
+  h.state.selectionError = null;
+  assert.deepEqual(updated(["b", "c"]), ["a", "b", "c", "d"]);
+  assert.deepEqual(updated([], "pickIds"), ["a"]);
 });
 
 test("refresh preserves unchanged thumbnails and releases discarded images after a view change", async () => {
@@ -568,11 +763,43 @@ test("clicking image and path controls preserves the original preference across 
   ]);
 });
 
+test("delegated pin actions resolve nested icon clicks and copy only the target asset", async () => {
+  const requests = [];
+  const h = createHarness(async (path, { body }) => {
+    const receipt = JSON.parse(body);
+    requests.push({ path, ...receipt });
+    return Response.json({ ...receipt, status: "copied", count: 1, downscaled: false });
+  });
+  const content = h.nodes.get("#content");
+  const asset = { id: "pin-2" };
+  const click = name => {
+    const button = { closest: selector => selector === ".pin-card" ? { asset } : null,
+      classList: { contains: key => name === key } };
+    content.fire("click", { target: { closest: selector => selector === "button" ? button : null } });
+  };
+  click("pin-expand");
+  assert.equal(h.state.previewAsset, asset);
+  click("pin-copy");
+  await setImmediate();
+  click("copy-path");
+  await setImmediate();
+  assert.deepEqual(requests, [
+    { path: "/api/clipboard", assetId: "pin-2", format: "image" },
+    { path: "/api/clipboard", assetId: "pin-2", format: "path" }
+  ]);
+});
+
 test("side-panel drags publish the original and a protected-mode lookup ID, then suppress the subsequent card click", () => {
   const harness = createHarness(async () => {}, undefined, "chrome-extension://oohnfleccdmfbggpnfdefgpbiabdhnke");
   const original = { url: "/originals/abc/key/sample.png", fileName: "sample.png", mime: "image/png" };
+  const content = harness.nodes.get("#content");
+  const assetRecord = { id: "sample", title: "Sample", original };
   const trigger = node();
-  const image = harness.pinOriginal({ title: "Sample", original }, trigger);
+  trigger.closest = selector => selector === ".pin-card" ? { asset: assetRecord } : null;
+  trigger.classList.contains = name => name === "preview-trigger";
+  const image = harness.pinOriginal(assetRecord, trigger);
+  image.tagName = "IMG";
+  image.closest = selector => [".preview-trigger", "button"].includes(selector) ? trigger : null;
   assert.equal(image.src, original.url);
   assert.equal(image.draggable, undefined, "leave the image's native file drag enabled");
   const url = harness.window.location.origin + original.url;
@@ -583,9 +810,9 @@ test("side-panel drags publish the original and a protected-mode lookup ID, then
     assert.equal(target, "chrome-extension://oohnfleccdmfbggpnfdefgpbiabdhnke");
     relayed = message;
   } };
-  image.fire("pointerdown", { button: 0 });
+  content.fire("pointerdown", { target: image, button: 0 });
   const stagedId = relayed.id;
-  image.fire("dragstart", { target: image, dataTransfer: { setData: (key, value) => types.set(key, value) } });
+  content.fire("dragstart", { target: image, dataTransfer: { setData: (key, value) => types.set(key, value) } });
   assert.equal(types.get("text/uri-list"), url);
   assert.equal(types.get("text/html"), '<img src="' + url + '">');
   assert.equal(types.get("DownloadURL"), "image/png:sample.png:" + url);
@@ -594,14 +821,16 @@ test("side-panel drags publish the original and a protected-mode lookup ID, then
   assert.deepEqual(JSON.parse(JSON.stringify(relayed.asset)), asset);
   assert.equal(types.get("application/x-boardflow-drag-" + stagedId), stagedId);
   let suppressed = 0;
-  const click = { detail: 1, stopImmediatePropagation: () => suppressed++ };
-  trigger.fire("click", click);
+  const click = { target: image, detail: 1, stopImmediatePropagation: () => suppressed++ };
+  content.fire("click", click);
   assert.equal(suppressed, 1);
-  trigger.fire("pointerdown");
-  trigger.fire("click", click);
+  assert.equal(harness.state.previewAsset, null);
+  content.fire("pointerdown", { target: image, button: 0 });
+  content.fire("click", click);
+  assert.equal(harness.state.previewAsset, assetRecord);
   assert.equal(suppressed, 1);
   let cancelled = false;
   image.currentSrc = "blob:thumbnail";
-  image.fire("dragstart", { target: image, preventDefault() { cancelled = true; } });
+  content.fire("dragstart", { target: image, preventDefault() { cancelled = true; } });
   assert.equal(cancelled, true);
 });

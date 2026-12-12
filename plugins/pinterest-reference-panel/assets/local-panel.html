@@ -34,12 +34,15 @@
     <div class="load-more-wrap"><button id="loadMoreButton" class="button secondary load-more" type="button" hidden>继续加载</button><p id="listEnd" class="list-end" hidden>已显示全部素材</p></div>
   </div>
   <footer id="referenceTray" class="reference-tray is-empty" aria-label="当前任务参考篮">
-    <ol id="selectionList" class="selection-list" aria-label="参考图顺序" hidden></ol>
-    <div class="tray-info">
-      <div class="tray-label"><strong>参考篮</strong><span id="selectionCount" class="count-badge">0 / 10</span><span id="selectionStatus" class="selection-status" role="status"></span></div>
-      <p id="selectionHint" class="selection-hint">点击图片加入参考篮</p>
+    <span id="trayGlass" aria-hidden="true"></span>
+    <div id="trayContent" class="tray-content">
+      <ol id="selectionList" class="selection-list" aria-label="参考图顺序" hidden></ol>
+      <div class="tray-info">
+        <div class="tray-label"><strong>参考篮</strong><span id="selectionCount" class="count-badge">0 / 10</span><span id="selectionStatus" class="selection-status" role="status"></span></div>
+        <p id="selectionHint" class="selection-hint">点击图片加入参考篮</p>
+      </div>
+      <div class="tray-actions"><button id="copySelection" type="button" class="tray-shortcut" disabled><kbd>⌘C</kbd> 复制图片</button><button id="copySelectionPath" type="button" class="copy-path" title="复制路径（⇧⌘C）" disabled>路径</button><button id="clearSelection" class="tray-clear" type="button" aria-label="清空参考篮" title="清空参考篮（Esc）" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button></div>
     </div>
-    <div class="tray-actions"><button id="copySelection" type="button" class="tray-shortcut" disabled><kbd>⌘C</kbd> 复制图片</button><button id="copySelectionPath" type="button" class="copy-path" title="复制路径（⇧⌘C）" disabled>路径</button><button id="clearSelection" class="tray-clear" type="button" aria-label="清空参考篮" title="清空参考篮（Esc）" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button></div>
   </footer>
   <div id="deleteStack" class="delete-stack" hidden>
     <div id="stackStrip" class="stack-strip" hidden>
@@ -56,6 +59,7 @@
       </button>
     </div>
     <div id="previewStage" class="preview-stage">
+      <canvas id="previewPlaceholder" aria-hidden="true" width="1" height="1" hidden></canvas>
       <p id="previewMessage" role="status">正在读取原图…</p>
       <img id="previewImage" alt="" hidden>
     </div>

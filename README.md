@@ -242,7 +242,10 @@ Codex 会尽量在右侧内嵌浏览器打开；如果只是排队没显示，�
 npm run check   # 类型检查
 npm test        # 构建插件，并运行插件与下载器的全部测试
 node scripts/benchmark-inbox.mjs  # 构建后用 1 万个临时文件测索引、搜索和交替翻页
+node scripts/check-panel.mjs      # 可选，使用本机 Chrome 和可被 Node 加载的 playwright 包
 ```
+
+浏览器检查用 240 张临时测试图，覆盖连续翻页、跳回前页、选图、预览和搜索。输出中的 `retained` 是跳转后仍绑定图片来源的卡片数。脚本使用临时素材库，禁用复制和移入废纸篓。Playwright 装在项目外时，可将 `NODE_PATH` 指向它所在的 `node_modules` 目录。
 
 | 目录 | 内容 |
 | --- | --- |

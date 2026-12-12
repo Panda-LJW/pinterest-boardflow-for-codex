@@ -21,7 +21,7 @@ const state = {
   thumbnailEpoch: 0, thumbnailActive: 0, thumbnailWaiters: [],
   selection: null, selectionError: null, selectionPending: 0, selectionSlow: false, selectionSlowTimer: null, selectionChain: Promise.resolve(), copyingSelection: false,
   previewAsset: null, previewUrl: null, previewGeneration: 0, previewController: null,
-  previewClosing: false, previewCloseToken: 0,
+  previewClosing: false, previewCloseToken: 0, previewStale: false,
   trashArmedId: null, trashArmTimer: null, trashingId: null,
   deleteMode: false, deletePicks: [], stackOpen: false, bulkArmed: false, bulkArmTimer: null, bulkTrashing: false,
   polling: false, pollTimer: null, pollDelay: 2000, toastTimer: null, searchTimer: null
@@ -95,7 +95,7 @@ function button(className, text, label, onClick) {
   const node = element("button", className, text);
   node.type = "button";
   if (label) { node.setAttribute("aria-label", label); node.title = label; }
-  node.addEventListener("click", onClick);
+  if (onClick) node.addEventListener("click", onClick);
   return node;
 }
 function formatBytes(bytes) {
@@ -180,15 +180,30 @@ function showToast(message, isError = false) {
   elements.toast.classList.add("is-visible");
   state.toastTimer = setTimeout(() => elements.toast.classList.remove("is-visible"), isError ? 5000 : 3000);
 }
+// A card, tray tile and delete stack can share one object URL. Track each
+// URL separately so a retired generation cannot release its replacement.
+const thumbnailBuffers = new Map();
+function discardThumbnail(id) {
+  const url = state.thumbnailUrls.get(id);
+  if (!url) return;
+  URL.revokeObjectURL(url);
+  thumbnailBuffers.delete(url);
+  state.thumbnailUrls.delete(id);
+}
 function clearThumbnailCache() {
   state.thumbnailEpoch += 1;
-  for (const url of state.thumbnailUrls.values()) URL.revokeObjectURL(url);
-  state.thumbnailUrls.clear();
+  for (const id of state.thumbnailUrls.keys()) discardThumbnail(id);
   state.thumbnailRequests.clear();
   state.thumbnailFailures.clear();
 }
 function sameFile(a, b) {
-  return a && b && a.id === b.id && a.updatedAt === b.updatedAt && a.size === b.size;
+  return a && b && a.id === b.id && a.updatedAt === b.updatedAt && a.size === b.size &&
+    a.width === b.width && a.height === b.height;
+}
+// The signed URL changes even when a replacement has the same byte count
+// and the file timestamp changed by less than one millisecond.
+function samePinSource(a, b) {
+  return sameFile(a, b) && a.original?.url === b.original?.url;
 }
 // A recents refresh should not invalidate every decoded pin. Keep only images
 // still used by this view or its trays, and never keep a changed file's bytes.
@@ -196,17 +211,14 @@ function reconcileThumbnails(assets, boards, versionChanged) {
   const previous = new Map(state.assets.map(asset => [asset.id, asset]));
   const keep = new Set();
   for (const asset of assets) {
-    if (!versionChanged || sameFile(previous.get(asset.id), asset)) keep.add(asset.id);
+    if (!versionChanged || samePinSource(previous.get(asset.id), asset)) keep.add(asset.id);
   }
   if (!versionChanged) {
     if (state.tab === "boards") for (const board of boards) for (const id of board.coverAssetIds) keep.add(id);
     for (const asset of state.selection?.entries ?? []) keep.add(asset.id);
     for (const asset of state.deletePicks) keep.add(asset.id);
   }
-  for (const [id, url] of state.thumbnailUrls) if (!keep.has(id) || state.thumbnailFailures.has(id)) {
-    URL.revokeObjectURL(url);
-    state.thumbnailUrls.delete(id);
-  }
+  for (const id of state.thumbnailUrls.keys()) if (!keep.has(id) || state.thumbnailFailures.has(id)) discardThumbnail(id);
   for (const id of state.thumbnailRequests.keys()) if (!keep.has(id)) state.thumbnailRequests.delete(id);
   state.thumbnailFailures.clear();
 }
@@ -232,6 +244,7 @@ function thumbnailUrl(assetId, image) {
       const blob = await api(`/api/thumbnails/${assetId}`, { expectBlob: true, timeoutMs: THUMBNAIL_TIMEOUT_MS });
       if (!current()) throw new Error("thumbnail-generation-changed");
       const url = URL.createObjectURL(blob);
+      thumbnailBuffers.set(url, { bytes: blob.size, readers: 0 });
       state.thumbnailUrls.set(assetId, url);
       return url;
     } catch (error) {
@@ -243,24 +256,93 @@ function thumbnailUrl(assetId, image) {
   });
   return request.promise;
 }
-const observedThumbnails = new Set();
+const pendingThumbnails = [];
+// Cards can move columns within a render. Only clean up subtrees that
+// stayed detached, without walking the grid on every tray update.
+const thumbnailCleanup = typeof MutationObserver === "undefined" ? null : new MutationObserver(records => {
+  for (const { removedNodes } of records) for (const node of removedNodes) {
+    if (node.nodeType !== 1 || node.isConnected) continue;
+    if (node.tagName === "IMG") stopObserving(node);
+    else if (node.childElementCount) node.querySelectorAll("img").forEach(stopObserving);
+  }
+});
+const observedThumbnails = thumbnailCleanup ? new WeakSet() : new Set();
+for (const list of [elements.content, elements.selectionList, elements.deleteStack]) {
+  thumbnailCleanup?.observe(list, { childList: true, subtree: true });
+}
+// Keep nearby reversals instant. Only images outside the preload margins
+// count towards the budget. Pixels are an estimate, not process memory.
+const recentImages = new Map();
+const MAX_RECENT_IMAGES = 32;
+const MAX_RECENT_BYTES = 32 * 1024 * 1024;
+let recentBytes = 0;
+function forgetRecent(image) {
+  recentBytes -= recentImages.get(image) || 0;
+  recentImages.delete(image);
+}
+function releaseImage(image) {
+  forgetRecent(image);
+  const url = image.getAttribute("src");
+  if (!url) return;
+  image.onload = image.onerror = null;
+  if (image.dataset.assetId) {
+    const buffer = thumbnailBuffers.get(url);
+    if (buffer && --buffer.readers === 0) discardThumbnail(image.dataset.assetId);
+  }
+  // Removing src after detachment can keep the old grid alive through
+  // Chromium's image viewport listener. Only reset cards we can reuse.
+  if (!image.isConnected) return;
+  // Files with no dimensions in their header need the decoded aspect
+  // ratio to keep the masonry column stable after removing the source.
+  if (image.naturalWidth && image.naturalHeight) {
+    const frame = image.closest(".thumb-frame:not(.has-ratio)");
+    if (frame) {
+      frame.style.setProperty("--thumb-ratio", `${image.naturalWidth} / ${image.naturalHeight}`);
+      frame.classList.add("has-ratio");
+    }
+  }
+  if (image.dataset.assetId) image.dataset.thumbnailState = "waiting";
+  image.classList.remove("is-loaded");
+  image.removeAttribute("src");
+}
+function trackImageRange(image, near) {
+  image.inThumbnailRange = near;
+  if (near) { forgetRecent(image); return; }
+  // A fast jump may leave before an original has decoded. In that case
+  // there are no pixels to preserve for a short reversal.
+  if (image.dataset.original && !image.naturalWidth) { releaseImage(image); return; }
+  if (!image.isConnected || !image.naturalWidth || !image.classList.contains("is-loaded") || recentImages.has(image)) return;
+  const compressed = thumbnailBuffers.get(image.getAttribute("src"))?.bytes ?? image.originalBytes ?? 0;
+  const bytes = image.naturalWidth * image.naturalHeight * 4 + compressed;
+  if (bytes > MAX_RECENT_BYTES) { releaseImage(image); return; }
+  recentImages.set(image, bytes);
+  recentBytes += bytes;
+  while (recentImages.size > MAX_RECENT_IMAGES || recentBytes > MAX_RECENT_BYTES) {
+    releaseImage(recentImages.keys().next().value);
+  }
+}
 // Native file drags need the actual source image. Limit look-ahead instead of
 // letting Chromium fetch several screens of full-resolution images on open.
 const originalObserver = !sidepanelParent || typeof IntersectionObserver === "undefined" ? null : new IntersectionObserver(entries => {
-  for (const { target, isIntersecting } of entries) if (isIntersecting && target.isConnected && target.dataset.original) {
-    stopObserving(target);
-    target.src = target.dataset.original;
-    delete target.dataset.original;
+  for (const { target: observed, isIntersecting } of entries) {
+    const target = observed.matches?.(".thumb-frame") ? observed.querySelector("img") : observed;
+    if (!target) continue;
+    trackImageRange(target, isIntersecting);
+    if (isIntersecting && target.isConnected && !target.hasAttribute("src")) loadOriginal(target);
   }
 }, { rootMargin: "240px 0px" });
 const thumbnailObserver = typeof IntersectionObserver === "undefined" ? null : new IntersectionObserver(entries => {
-  for (const { target, isIntersecting } of entries) {
-    target.inThumbnailRange = isIntersecting;
+  for (const { target: observed, isIntersecting } of entries) {
+    const target = observed.matches?.(".thumb-frame") ? observed.querySelector("img") : observed;
+    if (!target) continue;
+    trackImageRange(target, isIntersecting);
     if (isIntersecting && target.dataset.thumbnailState === "waiting") void loadThumbnail(target);
   }
 }, { rootMargin: "900px 0px" });
 function stopObserving(image) {
-  if (observedThumbnails.delete(image)) (image.dataset.original ? originalObserver : thumbnailObserver)?.unobserve(image);
+  if (!observedThumbnails.delete(image)) return;
+  (image.dataset.original ? originalObserver : thumbnailObserver)?.unobserve(image.rangeFrame ?? image);
+  releaseImage(image);
 }
 function thumbnailImage(assetId, alt = "") {
   const image = document.createElement("img");
@@ -268,16 +350,20 @@ function thumbnailImage(assetId, alt = "") {
   image.decoding = "async";
   image.dataset.assetId = assetId;
   image.dataset.thumbnailState = "pending";
+  pendingThumbnails.push(image);
   return image;
 }
 function hydrateThumbnails() {
-  for (const image of observedThumbnails) if (!image.isConnected) stopObserving(image);
-  for (const image of document.querySelectorAll('img[data-thumbnail-state="pending"]')) {
+  for (const image of pendingThumbnails) {
+    if (!image.isConnected) continue;
     image.dataset.thumbnailState = "waiting";
-    if (thumbnailObserver && !state.thumbnailUrls.has(image.dataset.assetId)) {
-      thumbnailObserver.observe(image); observedThumbnails.add(image);
-    }
-    else void loadThumbnail(image);
+    observedThumbnails.add(image);
+    thumbnailObserver?.observe(image.rangeFrame ?? image);
+    if (!thumbnailObserver || state.thumbnailUrls.has(image.dataset.assetId)) void loadThumbnail(image);
+  }
+  pendingThumbnails.length = 0;
+  if (!thumbnailCleanup) {
+    for (const image of observedThumbnails) if (!image.isConnected) stopObserving(image);
   }
 }
 async function loadThumbnail(image) {
@@ -295,21 +381,30 @@ async function loadThumbnail(image) {
   if (!assetId || state.thumbnailFailures.has(assetId)) { fail(); return; }
   image.dataset.thumbnailState = "loading";
   try {
-    const url = await thumbnailUrl(assetId, image);
-    if (!image.isConnected) return;
+    const url = state.thumbnailUrls.get(assetId) ?? await thumbnailUrl(assetId, image);
+    if (!image.isConnected) {
+      // Wait for other consumers awaiting this exact request to bind it.
+      if (url) Promise.resolve().then(() => {
+        if (thumbnailBuffers.get(url)?.readers === 0) discardThumbnail(assetId);
+      });
+      return;
+    }
     if (!url) {
       image.dataset.thumbnailState = "waiting";
       // Another consumer of the same request (e.g. the tray) may still be visible.
       if (image.inThumbnailRange !== false) void loadThumbnail(image);
       return;
     }
-    stopObserving(image);
-    image.addEventListener("load", () => {
+    const buffer = thumbnailBuffers.get(url);
+    if (buffer) buffer.readers++;
+    image.onload = () => {
+      image.onload = image.onerror = null;
       image.classList.add("is-loaded");
       image.dataset.thumbnailState = "loaded";
       frame?.querySelector(".thumb-skeleton")?.remove();
-    }, { once: true });
-    image.addEventListener("error", fail, { once: true });
+      if (image.inThumbnailRange === false) trackImageRange(image, false);
+    };
+    image.onerror = fail;
     image.src = url;
   } catch (error) {
     if (!image.isConnected) return;
@@ -326,8 +421,8 @@ function mergeSummary(summary, acceptVersion = true) {
 }
 const compactSearch = window.matchMedia?.("(max-width: 370px)");
 function updateSearchHint() {
-  elements.searchInput.placeholder = state.tab === "boards" ? "搜索图版名称"
-    : compactSearch?.matches ? "搜索素材" : "搜索标题、图版或 Pin ID";
+  setProperty(elements.searchInput, "placeholder", state.tab === "boards" ? "搜索图版名称"
+    : compactSearch?.matches ? "搜索素材" : "搜索标题、图版或 Pin ID");
 }
 compactSearch?.addEventListener("change", updateSearchHint);
 function updateChrome() {
@@ -335,34 +430,34 @@ function updateChrome() {
     : state.watcherStatus === "watching" ? [`${state.libraryTotal} 张 · 已同步`, "watching"]
       : state.watcherStatus === "degraded" ? ["周期扫描中", "degraded"]
         : state.watcherStatus === "stopped" ? ["监听已停止", "stopped"] : ["连接中", "starting"];
-  elements.watcherSummary.textContent = status[0];
-  elements.watcherSummary.dataset.state = status[1];
+  setText(elements.watcherSummary, status[0]);
+  setAttr(elements.watcherSummary, "data-state", status[1]);
   for (const [tab, node] of [["pins", elements.pinsTab], ["boards", elements.boardsTab]]) {
     node.classList.toggle("is-active", state.tab === tab);
-    node.setAttribute("aria-pressed", String(state.tab === tab));
+    setAttr(node, "aria-pressed", String(state.tab === tab));
   }
-  elements.refreshButton.disabled = state.refreshing;
-  elements.clearSearch.hidden = !state.query;
-  elements.sortSelect.disabled = state.tab === "boards";
+  setProperty(elements.refreshButton, "disabled", state.refreshing);
+  setProperty(elements.clearSearch, "hidden", !state.query);
+  setProperty(elements.sortSelect, "disabled", state.tab === "boards");
   sortMenu.sync();
   updateSearchHint();
   const banner = state.offline ? "连接暂时中断，现有素材保留。正在自动重连，也可点击刷新重试。"
     : (state.transfer?.failed ?? 0) > 0 ? `有 ${state.transfer.failed} 个文件未能收取，原文件仍保留在下载临时区。`
       : state.watcherStatus === "degraded" ? "实时监听暂不可用，周期扫描仍在运行。" : "";
-  elements.statusBanner.hidden = !banner;
+  setProperty(elements.statusBanner, "hidden", !banner);
   elements.statusBanner.classList.toggle("is-danger", state.offline || (state.transfer?.failed ?? 0) > 0);
-  elements.statusBanner.textContent = banner;
-  elements.content.setAttribute("aria-busy", String(state.pageLoading || state.initialLoading));
-  elements.content.inert = state.pageLoading && state.dataView !== viewKey();
-  elements.loadMoreButton.disabled = state.pageLoading;
-  elements.loadMoreButton.textContent = state.pageLoading ? "正在加载…" : "继续加载";
-  elements.resultSummary.textContent = state.deleteMode && state.tab === "pins" ? `点选要删除的图片 · 已选 ${state.deletePicks.length} 张`
+  setText(elements.statusBanner, banner);
+  setAttr(elements.content, "aria-busy", String(state.pageLoading || state.initialLoading));
+  setProperty(elements.content, "inert", state.pageLoading && state.dataView !== viewKey());
+  setProperty(elements.loadMoreButton, "disabled", state.pageLoading);
+  setText(elements.loadMoreButton, state.pageLoading ? "正在加载…" : "继续加载");
+  setText(elements.resultSummary, state.deleteMode && state.tab === "pins" ? `点选要删除的图片 · 已选 ${state.deletePicks.length} 张`
     : state.initialLoading ? "正在读取素材…"
     : state.pageLoading ? "正在查找…" : state.pageError ? "读取失败，请重试"
       : state.tab === "boards" ? `${visibleBoards().length} 个图版`
-        : state.query ? `找到 ${state.total} 张图片` : `${state.boardTitle || "全部素材"} · ${state.total} 张`;
+        : state.query ? `找到 ${state.total} 张图片` : `${state.boardTitle || "全部素材"} · ${state.total} 张`);
   const filterKey = state.tab === "pins" ? state.boardId ?? "" : "";
-  elements.boardFilter.hidden = !filterKey;
+  setProperty(elements.boardFilter, "hidden", !filterKey);
   if (elements.boardFilter.dataset.key !== filterKey) {
     elements.boardFilter.dataset.key = filterKey;
     elements.boardFilter.replaceChildren();
@@ -385,9 +480,37 @@ function applyCopyState(card, assetId) {
   card.classList.toggle("is-copying", copying);
   card.classList.toggle("is-copied", copied);
 }
+function pinCardById(assetId) {
+  return elements.content.firstElementChild?.cardsById?.get(assetId);
+}
+// The visible badge depends on the pick's position, including when an earlier
+// item is removed or moved. Never walk unrelated pins to update a small list.
+function syncPinNumbers(field, entries, update) {
+  const grid = elements.content.firstElementChild;
+  if (!grid?.cardsById) return;
+  const previous = grid[field];
+  const ids = grid[field] = entries.map(entry => entry.id);
+  if (field === "selectionIds" && grid.canSelect !== canSelectReferences()) {
+    // Attaching or losing a basket changes the action label on every card.
+    grid.canSelect = canSelectReferences();
+    for (const card of grid.cardsById.values()) update(card);
+    return;
+  }
+  const changed = new Set();
+  for (let i = 0; i < Math.max(previous.length, ids.length); i++) {
+    if (previous[i] === ids[i]) continue;
+    if (i < previous.length) changed.add(previous[i]);
+    if (i < ids.length) changed.add(ids[i]);
+  }
+  for (const id of changed) {
+    const card = grid.cardsById.get(id);
+    if (card) update(card);
+  }
+}
 function updateCopyState(assetId) {
   if (!assetId) return;
-  for (const card of elements.content.querySelectorAll(".pin-card")) if (card.dataset.assetId === assetId) applyCopyState(card, assetId);
+  const card = pinCardById(assetId);
+  if (card) applyCopyState(card, assetId);
   if (state.previewAsset?.id === assetId) {
     elements.previewCopy.setAttribute("aria-busy", String(state.pendingCopies.has(assetId)));
     elements.previewCopyPath.setAttribute("aria-busy", String(state.pendingCopies.has(assetId)));
@@ -396,6 +519,7 @@ function updateCopyState(assetId) {
 // Writing an attribute, even with the same value, invalidates style for that card.
 function setAttr(node, name, value) { if (node && node.getAttribute(name) !== value) node.setAttribute(name, value); }
 function setText(node, value) { if (node && node.textContent !== value) node.textContent = value; }
+function setProperty(node, key, value) { if (node[key] !== value) node[key] = value; }
 function canSelectReferences() { return Boolean(state.selection) && !state.selectionError; }
 function applySelectionState(card) {
   const id = card.dataset.assetId;
@@ -444,34 +568,66 @@ function writeOriginalDrag(event, original) {
   transfer.setData("application/x-boardflow-drag-" + id, id);
 }
 
-function pinOriginal(asset, trigger) {
+// Keep pin handlers on the list, including clicks on the expand button's SVG.
+// Storing drag suppression on the trigger keeps detached cards collectible.
+elements.content.addEventListener("click", event => {
+  const control = event.target.closest("button");
+  const asset = control?.closest(".pin-card")?.asset;
+  if (!asset) return;
+  if (control.classList.contains("preview-trigger")) {
+    if (control.dragged && event.detail !== 0) { event.stopImmediatePropagation(); return; }
+    activatePin(asset);
+  } else if (control.classList.contains("pin-expand")) void openPreview(asset);
+  else if (control.classList.contains("pin-copy")) void copyAsset(asset, "image", control);
+  else if (control.classList.contains("copy-path")) void copyAsset(asset, "path", control);
+});
+if (sidepanelParent) {
+  elements.content.addEventListener("pointerdown", event => {
+    const trigger = event.target.closest(".preview-trigger");
+    if (!trigger) return;
+    trigger.dragged = false;
+    if (event.button !== 0 || event.target.tagName !== "IMG") return;
+    const original = trigger.closest(".pin-card")?.asset.original;
+    if (original) stageOriginalDrag(original);
+  });
+  elements.content.addEventListener("dragstart", event => {
+    const trigger = event.target.closest(".preview-trigger");
+    if (!trigger || event.target.tagName !== "IMG") return;
+    trigger.dragged = true;
+    writeOriginalDrag(event, trigger.closest(".pin-card")?.asset.original);
+  });
+}
+
+function loadOriginal(image) {
+  const finish = () => {
+    image.onload = image.onerror = null;
+    image.parentElement?.querySelector(".thumb-skeleton")?.remove();
+  };
+  image.onload = () => {
+    finish();
+    image.classList.add("is-loaded");
+    if (image.inThumbnailRange === false) trackImageRange(image, false);
+  };
+  image.onerror = () => {
+    finish();
+    stopObserving(image);
+    image.closest(".thumb-frame")?.classList.add("has-error");
+  };
+  image.src = image.dataset.original;
+}
+function pinOriginal(asset, frame) {
   const image = element("img", "");
   image.alt = asset.title;
   image.decoding = "async";
-  image.loading = "lazy";
-  let dragged = false;
-  image.addEventListener("pointerdown", event => { if (event.button === 0) stageOriginalDrag(asset.original); });
-  trigger.addEventListener("pointerdown", () => { dragged = false; });
-  trigger.addEventListener("click", event => {
-    if (dragged && event.detail !== 0) event.stopImmediatePropagation();
-  }, true);
-  image.addEventListener("dragstart", event => {
-    dragged = true;
-    writeOriginalDrag(event, asset.original);
-  });
-  image.addEventListener("load", () => {
-    image.classList.add("is-loaded");
-    trigger.querySelector(".thumb-skeleton")?.remove();
-  });
-  image.addEventListener("error", () => {
-    trigger.closest(".thumb-frame")?.classList.add("has-error");
-    trigger.querySelector(".thumb-skeleton")?.remove();
-  });
+  // The observer already postpones assigning src. A second lazy-load
+  // check would delay an image that just entered our preload margin.
+  if (!originalObserver) image.loading = "lazy";
+  image.dataset.original = asset.original.url;
   if (originalObserver) {
-    image.dataset.original = asset.original.url;
-    originalObserver.observe(image);
+    image.originalBytes = asset.size;
+    originalObserver.observe(frame ?? image);
     observedThumbnails.add(image);
-  } else image.src = asset.original.url;
+  } else loadOriginal(image);
   return image;
 }
 function pinCard(asset) {
@@ -484,11 +640,13 @@ function pinCard(asset) {
     frame.classList.add("has-ratio");
     frame.style.setProperty("--thumb-ratio", `${asset.width} / ${asset.height}`);
   }
-  const preview = button("preview-trigger", null, `加入参考：${asset.title}`, () => activatePin(asset));
-  const image = sidepanelParent && asset.original ? pinOriginal(asset, preview) : thumbnailImage(asset.id, asset.title);
+  const preview = button("preview-trigger", null);
+  const image = sidepanelParent && asset.original ? pinOriginal(asset, frame) : thumbnailImage(asset.id, asset.title);
+  // Observe the frame itself: content-visibility may skip its descendants.
+  image.rangeFrame = frame;
   if (sidepanelParent && !asset.original) image.draggable = false;
   preview.append(image, element("span", "thumb-skeleton"));
-  const expand = button("pin-expand", null, `放大预览：${asset.title}`, () => void openPreview(asset));
+  const expand = button("pin-expand", null, `放大预览：${asset.title}`);
   expand.title = "放大预览";
   expand.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7"/></svg>';
   frame.append(preview, expand, element("span", "pin-order"), element("span", "pin-check"));
@@ -504,8 +662,8 @@ function pinCard(asset) {
   copy.append(meta);
   const actions = element("div", "pin-copy-actions");
   actions.append(
-    button("pin-copy", "复制", `复制图片：${asset.title}`, event => void copyAsset(asset, "image", event.currentTarget)),
-    button("copy-path", "路径", `复制路径：${asset.title}`, event => void copyAsset(asset, "path", event.currentTarget))
+    button("pin-copy", "复制", `复制图片：${asset.title}`),
+    button("copy-path", "路径", `复制路径：${asset.title}`)
   );
   body.append(copy, actions);
   card.append(frame, body);
@@ -582,73 +740,135 @@ function readingPosition(cards, keep) {
   return closest;
 }
 
-function distributeCards(columns, cards) {
+// Card centers increase down each column. Check just the nearest surviving
+// center on each side instead of forcing geometry reads on the entire grid.
+function gridReadingPosition(keep) {
+  const grid = elements.content.firstElementChild;
+  if (!window.scrollY || !grid?.cardsById) return null;
+  const candidates = [];
+  for (const column of grid.children) {
+    const cards = column.children;
+    let low = 0, high = cards.length;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      const { top, bottom } = cards[mid].getBoundingClientRect();
+      if (top + bottom < window.innerHeight) low = mid + 1;
+      else high = mid;
+    }
+    for (const step of [-1, 1]) {
+      let i = step === -1 ? low - 1 : low;
+      while (cards[i] && keep && !keep.has(cards[i].dataset.key)) i += step;
+      if (cards[i]) candidates.push(cards[i]);
+    }
+  }
+  return readingPosition(candidates);
+}
+
+function distributeCards(columns, cards, reorder = false) {
   if (!cards.length) return;
-  if (columns.length === 1) { columns[0].append(...cards); return; }
-  // Measure a batch at its final column width in one layout pass. Reading
-  // offsetHeight after each append used to force a full layout for every pin.
-  const heights = columns.map(column => column.getBoundingClientRect().height);
-  columns[0].append(...cards);
+  if (columns.length === 1 && !reorder) { columns[0].append(...cards); return; }
+  // During a refresh, measure existing cards in place. Only new pins need a
+  // temporary spot at the final column width before the single layout pass.
+  const heights = columns.map(column => reorder ? 0 : column.getBoundingClientRect().height);
+  const added = reorder ? new Set(cards.filter(card => !card.isConnected)) : null;
+  if (!added || added.size) columns[0].append(...(added ?? cards));
   const gap = parseFloat(getComputedStyle(cards[0]).marginBottom);
   const sizes = cards.map(card => card.getBoundingClientRect().height + gap);
+  const last = columns.map(() => null);
   for (const [i, card] of cards.entries()) {
     const index = heights.indexOf(Math.min(...heights));
-    if (index) columns[index].append(card);
+    const column = columns[index];
+    if (reorder) {
+      const target = last[index] ? last[index].nextElementSibling : column.firstElementChild;
+      if (target !== card) {
+        if (!added.has(card)) card.style.animation = "none";
+        column.insertBefore(card, target);
+      }
+      last[index] = card;
+    } else if (index) column.append(card);
     heights[index] += sizes[i];
   }
 }
-function reconcileMasonry(records, key, stamp, create) {
+function reconcileMasonry(records) {
   const columnCount = masonryColumnCount();
-  const keys = records.map(key);
+  const keys = records.map(asset => asset.id);
   let grid = elements.content.firstElementChild;
-  const previousKeys = grid?.classList.contains("masonry") ? grid.masonryKeys ?? [] : null;
-  const appendOnly = previousKeys !== null && grid.children.length === columnCount && previousKeys.length <= keys.length && previousKeys.every((id, index) => id === keys[index]);
-  const oldCards = previousKeys === null ? [] : [...grid.querySelectorAll(".pin-card")];
-  const existing = new Map(oldCards.map(node => [node.dataset.key, node]));
-  const position = !appendOnly && grid?.dataView === state.dataView ? readingPosition(oldCards, new Set(keys)) : null;
+  const existing = grid?.cardsById;
+  const previousCount = existing?.size ?? 0;
+  const sameColumns = existing && grid.children.length === columnCount && grid.dataView === state.dataView;
+  let appendOnly = sameColumns && previousCount <= keys.length;
+  if (appendOnly) {
+    let index = 0;
+    for (const id of existing.keys()) {
+      if (keys[index++] !== id) { appendOnly = false; break; }
+    }
+  }
+  const cardsById = appendOnly ? existing : new Map();
+  const position = !appendOnly && grid?.dataView === state.dataView ? gridReadingPosition(new Set(keys)) : null;
   const focused = document.activeElement;
-  const cardFor = (record, index, batchIndex) => {
-    const id = keys[index], signature = stamp(record);
-    let card = existing.get(id);
-    if (needsCardUpdate(card, signature)) {
-      const fresh = create(record); fresh.dataset.key = id; fresh.dataset.stamp = signature;
+  const cardFor = (record, batchIndex) => {
+    const id = record.id;
+    let card = existing?.get(id);
+    if (!samePinSource(card?.asset, record) || grid.thumbnailEpoch !== state.thumbnailEpoch ||
+        (state.refreshing && card.querySelector(".has-error"))) {
+      const fresh = pinCard(record); fresh.dataset.key = id;
       fresh.style.setProperty("--enter-delay", `${Math.min(batchIndex, 6) * 18}ms`);
       if (card) fresh.style.animation = "none";
       if (appendOnly) card?.replaceWith(fresh);
       card = fresh;
-    } else if (!appendOnly) card.style.animation = "none";
+    } else if (!sameColumns) card.style.animation = "none";
+    card.asset = record;
+    cardsById.set(id, card);
     return card;
   };
   if (appendOnly) {
     const columns = [...grid.children];
-    for (let index = 0; index < previousKeys.length; index += 1) cardFor(records[index], index, index);
-    distributeCards(columns, records.slice(previousKeys.length).map((record, i) => cardFor(record, previousKeys.length + i, i)));
+    // A page from the same revision cannot change existing stamps. A manual
+    // refresh still revisits failed thumbnails, and reconnects renew drag URLs.
+    if (state.refreshing || grid.version !== state.version || grid.thumbnailEpoch !== state.thumbnailEpoch) {
+      for (let i = 0; i < previousCount; i++) cardFor(records[i], i);
+    }
+    distributeCards(columns, records.slice(previousCount).map(cardFor));
   } else {
-    grid = element("section", "masonry");
-    const columns = Array.from({ length: columnCount }, () => element("div", "masonry-column"));
-    grid.append(...columns);
-    elements.content.replaceChildren(grid);
-    distributeCards(columns, records.map((record, i) => cardFor(record, i, i)));
+    const cards = records.map(cardFor);
+    if (sameColumns) {
+      for (const [id, card] of existing) if (cardsById.get(id) !== card) card.remove();
+      distributeCards([...grid.children], cards, true);
+    } else {
+      const previous = grid;
+      grid = element("section", "masonry");
+      grid.selectionIds = previous?.selectionIds ?? (state.selection?.entries ?? []).map(entry => entry.id);
+      grid.pickIds = previous?.pickIds ?? state.deletePicks.map(asset => asset.id);
+      grid.canSelect = previous?.canSelect ?? canSelectReferences();
+      const columns = Array.from({ length: columnCount }, () => element("div", "masonry-column"));
+      grid.append(...columns);
+      elements.content.replaceChildren(grid);
+      distributeCards(columns, cards);
+    }
     if (position) {
-      const anchor = grid.querySelector(`[data-key="${position.id}"]`);
+      const anchor = cardsById.get(position.id);
       window.scrollBy({ top: anchor.getBoundingClientRect().top - position.top, behavior: "instant" });
       lastScrollY = window.scrollY;
     }
     if (grid.contains(focused)) focused.focus({ preventScroll: true });
   }
-  grid.masonryKeys = keys;
+  grid.cardsById = cardsById;
+  grid.version = state.version;
+  grid.thumbnailEpoch = state.thumbnailEpoch;
   grid.dataView = state.dataView;
+  lastColumnCount = columnCount;
 }
 // Fetch the next page while the end of the list is still about 1.5 screens away.
-// Geometry is read on every check because observer entries lag behind a fresh render.
 const loadMoreSentinel = elements.loadMoreButton.parentElement;
-function maybeAutoLoad() {
+function maybeAutoLoad(entries) {
   if (state.tab !== "pins" || !state.nextCursor || state.pageLoading || state.pageError || state.initialLoading || !loadMoreSentinel) return;
-  if (loadMoreSentinel.getBoundingClientRect().top < window.innerHeight * 2.5) void loadPage();
+  // Touching the boundary counts as intersecting. A second strict geometry
+  // test could drop that one notification and leave the list stuck forever.
+  const near = entries ? entries.at(-1)?.isIntersecting : loadMoreSentinel.getBoundingClientRect().top <= window.innerHeight * 2.5;
+  if (near) void loadPage();
 }
-if (typeof IntersectionObserver !== "undefined" && loadMoreSentinel) {
-  new IntersectionObserver(() => maybeAutoLoad(), { rootMargin: "0px 0px 150% 0px" }).observe(loadMoreSentinel);
-}
+const moreObserver = typeof IntersectionObserver !== "undefined" && loadMoreSentinel
+  ? new IntersectionObserver(maybeAutoLoad, { rootMargin: "0px 0px 150% 0px" }) : null;
 let lastColumnCount = null;
 window.addEventListener("resize", () => {
   if (state.tab !== "pins" || !state.assets.length) return;
@@ -669,16 +889,19 @@ function renderContent() {
     else elements.content.replaceChildren(emptyState(state.query ? "没有匹配的图版" : "还没有图版", state.query ? "试试更短的关键词，或清除搜索。" : "从 Pinterest 下载图片后，素材文件夹会显示在这里。"));
     elements.loadMoreButton.hidden = true; elements.listEnd.hidden = true;
   } else {
-    if (state.assets.length) {
-      reconcileMasonry(state.assets, asset => asset.id, asset => `${asset.updatedAt}:${asset.size}:${asset.width}x${asset.height}:${state.thumbnailEpoch}`, pinCard);
-      lastColumnCount = masonryColumnCount();
-    }
+    if (state.assets.length) reconcileMasonry(state.assets);
     else elements.content.replaceChildren(emptyState(state.query ? "没有找到相关图片" : state.boardId ? "这个图版还没有图片" : "留下一点灵感", state.query ? "搜索会覆盖整个素材库。试试其他标题、图版名称或 Pin ID。" : "在 Pinterest 扩展中下载图片，它们会自动出现在这里。", state.query ? "清除搜索" : null, state.query ? clearSearch : null));
     elements.loadMoreButton.hidden = !state.nextCursor;
     elements.listEnd.hidden = !state.assets.length || Boolean(state.nextCursor);
   }
   hydrateThumbnails();
-  maybeAutoLoad();
+  // While scrolling straight to the bottom, the sentinel can stay visible
+  // through the entire append. Re-arm for fresh geometry after this paint.
+  if (moreObserver) {
+    moreObserver.disconnect();
+    moreObserver.takeRecords();
+    if (state.tab === "pins" && state.nextCursor) moreObserver.observe(loadMoreSentinel);
+  } else maybeAutoLoad();
 }
 async function requestCopy({ path, body }, format, count) {
   const original = format === "image" && elements.copyOriginal.checked;
@@ -695,6 +918,7 @@ async function requestCopy({ path, body }, format, count) {
   return body.assetId ? `绝对路径已复制 · 回到对话按 ${PASTE_KEY}` : `已复制 ${count} 张图片的路径 · 回到对话按 ${PASTE_KEY}`;
 }
 async function copyAsset(asset, format = "image", control) {
+  if (state.previewStale && asset === state.previewAsset) { showToast(STALE_PREVIEW_MESSAGE, true); return; }
   if (state.pendingCopies.size || state.copyingSelection) { showToast("正在复制，请稍候"); return; }
   clearCopyFeedback();
   state.pendingCopies.add(asset.id); updateCopyState(asset.id);
@@ -711,8 +935,30 @@ function clearCopyFeedback() {
   state.copiedAssetId = null;
   updateCopyState(previousAssetId);
 }
-async function loadPage({ reset = false } = {}) {
-  if (!reset && state.pageLoading) return;
+// IDs represent paths. A confirmation and an open preview belong to the
+// particular files the user saw, even if the same paths are filled again.
+function reconcilePendingActions(assets, previousPreview, versionChanged) {
+  if (!state.previewAsset && !state.deletePicks.length) return;
+  const current = new Map(assets.map(asset => [asset.id, asset]));
+  const reconnecting = state.version === null;
+  const changed = (asset, previous) => {
+    const fresh = current.get(asset.id);
+    if (!fresh) return versionChanged && previous && state.dataView === viewKey();
+    return !sameFile(asset, fresh) || (!reconnecting && previous && !samePinSource(previous, fresh));
+  };
+  if (state.previewAsset && !state.previewStale && changed(state.previewAsset, previousPreview)) markPreviewStale();
+  if (state.bulkTrashing || !state.deletePicks.length) return;
+  const remaining = state.deletePicks.filter(asset => !changed(asset, asset));
+  const removed = state.deletePicks.length - remaining.length;
+  state.deletePicks = remaining.map(asset => current.get(asset.id) ?? asset);
+  if (removed) {
+    disarmBulkTrash(false);
+    renderDeleteStack();
+    showToast(`素材库已变化，已取消勾选 ${removed} 张，请重新核对`);
+  }
+}
+async function loadPage({ reset = false, retried = false } = {}) {
+  if (!reset && (state.pageLoading || !state.nextCursor || state.tab !== "pins" || state.dataView !== viewKey())) return;
   if (reset) state.pageGeneration += 1;
   const generation = state.pageGeneration;
   const requestedTab = state.tab, requestedBoardId = state.boardId;
@@ -727,8 +973,15 @@ async function loadPage({ reset = false } = {}) {
     if (requestedCursor) params.set("cursor", requestedCursor);
     if (requestedBoardId) params.set("boardId", requestedBoardId);
     if (requestedQuery && requestedTab === "pins") params.set("q", requestedQuery);
+    const pageEpoch = state.thumbnailEpoch;
     const result = await api(`/api/inbox?${params}`);
     if (!isCurrentRequest()) return;
+    // A parallel status request can renew the session while a successful
+    // response from the old server is still being read. Versions may coincide.
+    if (pageEpoch !== state.thumbnailEpoch) {
+      if (retried) return;
+      return await loadPage({ reset: true, retried: true });
+    }
     const page = result.page;
     if (!reset && page.version !== state.version) {
       // Offset cursors from different library versions must never be combined.
@@ -736,13 +989,12 @@ async function loadPage({ reset = false } = {}) {
     }
     // Publish a consistent view only once. If the library changes again in
     // flight, leave the previous pages intact for the next status poll.
-    const pageEpoch = state.thumbnailEpoch;
     let nextCursor = page.nextCursor;
     const assets = reset ? page.assets : [...state.assets, ...page.assets];
     // Keep the open preview and its next pin reachable even if an insertion
     // moves them across a page boundary. A tray-only preview is independent.
     const preview = state.previewAsset && state.assets.find(asset => asset.id === state.previewAsset.id);
-    const anchor = depth && page.total > state.total && (preview || readingPosition(elements.content.querySelectorAll(".pin-card")));
+    const anchor = depth && page.total > state.total && (preview || gridReadingPosition());
     const maxDepth = depth + (page.total - state.total) + (preview ? 1 : 0);
     const missingAnchor = () => anchor && assets.length < maxDepth &&
       !assets.some((asset, i) => asset.id === anchor.id && (!preview || i < assets.length - 1));
@@ -753,13 +1005,17 @@ async function loadPage({ reset = false } = {}) {
       assets.push(...more.page.assets);
       nextCursor = more.page.nextCursor;
     }
-    if (reset) reconcileThumbnails(assets, page.boards, page.version !== state.version);
+    if (reset) {
+      const versionChanged = page.version !== state.version;
+      reconcilePendingActions(assets, preview, versionChanged);
+      reconcileThumbnails(assets, page.boards, versionChanged);
+    }
     state.assets = assets;
     state.boards = page.boards; state.total = page.total; state.libraryTotal = page.libraryTotal;
     state.nextCursor = nextCursor; state.dataView = viewKey();
     const reconnecting = state.version === null && sidepanelParent && elements.previewDialog.open;
     mergeSummary(page); state.offline = false; state.pollDelay = 2000;
-    if (reconnecting) void reconnectPreview();
+    if (reconnecting && !state.previewStale) void reconnectPreview();
     updatePreviewControls();
     return true;
   } catch (error) {
@@ -784,7 +1040,11 @@ async function refreshNow() {
 }
 function applySelection(result) {
   if (state.selection && result.revision < state.selection.revision) return;
-  const changed = JSON.stringify(result) !== JSON.stringify(state.selection);
+  if (state.previewAsset?.status && !state.previewStale) {
+    const entry = result.entries.find(item => item.id === state.previewAsset.id);
+    if (entry && (entry.status !== "ready" || !sameFile(entry, state.previewAsset))) markPreviewStale();
+  }
+  const changed = Boolean(state.selectionError) || JSON.stringify(result) !== JSON.stringify(state.selection);
   const countChanged = state.selection && result.entries.length !== state.selection.entries.length;
   state.selection = result; state.selectionError = null;
   if (changed) renderSelection(); else updateSelectionStatus();
@@ -798,47 +1058,75 @@ async function loadSelection() {
 function updateSelectionStatus() {
   const entries = state.selection?.entries ?? [];
   const unavailable = entries.some(entry => entry.status !== "ready");
-  elements.selectionCount.textContent = `${entries.length} / 10`;
+  setText(elements.selectionCount, `${entries.length} / 10`);
   const status = state.selectionError ? "未同步" : state.selectionPending && state.selectionSlow ? "保存中…" : unavailable ? "需要检查" : entries.length ? "已就绪" : "";
-  if (elements.selectionStatus.textContent !== status) elements.selectionStatus.textContent = status;
+  setText(elements.selectionStatus, status);
   elements.selectionStatus.classList.toggle("is-error", Boolean(state.selectionError) || unavailable);
   // A pending save still blocks copying, but must not dim the controls: every pick
   // saves for a few milliseconds, which made them flash.
-  elements.clearSelection.disabled = !entries.length || !state.selection;
+  setProperty(elements.clearSelection, "disabled", !entries.length || !state.selection);
   const unusable = !entries.length || unavailable || Boolean(state.selectionError);
-  elements.copySelection.dataset.blocked = String(unusable || Boolean(state.selectionPending) || state.copyingSelection);
-  elements.copySelection.disabled = unusable;
-  elements.copySelectionPath.disabled = unusable;
-  elements.selectionHint.textContent = !referenceSessionId ? "此页可浏览素材；请让 AI 助手为当前任务打开参考篮。"
+  setAttr(elements.copySelection, "data-blocked", String(unusable || Boolean(state.selectionPending) || state.copyingSelection));
+  setProperty(elements.copySelection, "disabled", unusable);
+  setProperty(elements.copySelectionPath, "disabled", unusable);
+  setText(elements.selectionHint, !referenceSessionId ? "此页可浏览素材；请让 AI 助手为当前任务打开参考篮。"
     : state.selectionError || (unavailable ? "有参考图已变化或不可用，请移除后重新选择。"
       : !entries.length ? "点击图片加入参考篮"
-        : sidepanelParent ? "把图片拖到网页或复制后粘贴" : "回到对话说“使用选中的参考图”");
+        : sidepanelParent ? "把图片拖到网页或复制后粘贴" : "回到对话说“使用选中的参考图”"));
   elements.selectionHint.classList.toggle("is-error", Boolean(state.selectionError) || unavailable);
   const empty = !entries.length && !state.selectionError;
   elements.referenceTray.classList.toggle("is-empty", empty);
-  elements.referenceTray.setAttribute("aria-busy", String(state.selectionPending > 0));
+  setAttr(elements.referenceTray, "aria-busy", String(state.selectionPending > 0));
+}
+const trayGlass = document.querySelector("#trayGlass");
+const trayContent = document.querySelector("#trayContent");
+// Only the glass changes size. The controls lay out once at their final size,
+// then a matching clip reveals them without squeezing text or wrapping twice.
+function animateTray(before, after) {
+  if (!before.width || !after.width || !before.height || !after.height) return;
+  const side = Math.max(0, (after.width - before.width) / 2);
+  const top = Math.max(0, after.height - before.height);
+  if (Math.abs(before.width - after.width) < 1 && Math.abs(before.height - after.height) < 1) return;
+  const expanding = top > 0 || side > 0;
+  const timing = expanding ? SPRING : { ...SPRING, duration: 210 };
+  playMotion(trayGlass, [
+    { transform: `scale(${before.width / after.width},${before.height / after.height})` },
+    { transform: "scale(1,1)" }
+  ], timing);
+  if (expanding) playMotion(trayContent, [
+    { clipPath: `inset(${top}px ${side}px 0 round 24px)` },
+    { clipPath: "inset(0 0 0 round 24px)" }
+  ], timing);
 }
 function renderSelection() {
-  const trayBefore = elements.referenceTray.getBoundingClientRect();
+  const trayBefore = trayGlass.getBoundingClientRect();
   const wasEmpty = elements.referenceTray.classList.contains("is-empty");
+  const scrollLeft = elements.selectionList.scrollLeft;
   const positions = new Map([...elements.selectionList.children].map(node => [node.dataset.assetId, node.getBoundingClientRect()]));
-  nodeMotions.get(elements.referenceTray)?.cancel();
+  nodeMotions.get(trayGlass)?.cancel();
+  nodeMotions.get(trayContent)?.cancel();
   for (const node of elements.selectionList.children) nodeMotions.get(node)?.cancel();
   updateSelectionStatus();
   const focused = document.activeElement;
   const focusedItem = focused?.closest?.(".selection-item");
   const focusedId = focusedItem?.dataset.assetId;
   const focusedAction = focused?.dataset.selectionAction;
-  const scrollLeft = elements.selectionList.scrollLeft;
   const entries = state.selection?.entries ?? [];
   elements.selectionList.hidden = !entries.length;
-  // Keep existing tiles (their thumbnails are already decoded); only new picks get new nodes.
+  // Another window can remove, replace and reselect a file between polls.
+  // The ID is derived from its path and stays the same in that case.
   const existingTiles = new Map([...elements.selectionList.children].map(node => [node.dataset.assetId, node]));
   const tiles = entries.map((entry, index) => {
     const ready = entry.status === "ready";
     let item = existingTiles.get(entry.id);
-    if (!item || item.dataset.status !== entry.status) {
+    if (!item || item.dataset.status !== entry.status || !sameFile(item.asset, entry)) {
+      if (item && !sameFile(item.asset, entry) && !sameFile(pinCardById(entry.id)?.asset, entry)) {
+        discardThumbnail(entry.id);
+        state.thumbnailRequests.delete(entry.id);
+        state.thumbnailFailures.delete(entry.id);
+      }
       item = element("li", "selection-item");
+      item.asset = entry;
       item.dataset.assetId = entry.id;
       item.dataset.status = entry.status;
       item.classList.toggle("is-unavailable", !ready);
@@ -868,26 +1156,20 @@ function renderSelection() {
     const fallback = item?.querySelector(".selection-thumb") || elements.selectionList.querySelector(".selection-thumb") || elements.searchInput;
     (action && !action.disabled ? action : fallback).focus({ preventScroll: true });
   }
-  for (const card of elements.content.querySelectorAll(".pin-card")) applySelectionState(card);
+  syncPinNumbers("selectionIds", entries, applySelectionState);
   updatePreviewControls(); hydrateThumbnails();
   const trayAfter = elements.referenceTray.getBoundingClientRect();
   const items = [...elements.selectionList.children].map(node => ({ node, after: node.getBoundingClientRect(), before: positions.get(node.dataset.assetId) }));
-  const spring = { duration: SPRING.duration, easing: SPRING.easing };
-  if (Math.abs(trayBefore.width - trayAfter.width) > 1 || Math.abs(trayBefore.height - trayAfter.height) > 1) {
-    playMotion(elements.referenceTray, [
-      { width: `${trayBefore.width}px`, height: `${trayBefore.height}px` },
-      { width: `${trayAfter.width}px`, height: `${trayAfter.height}px` }
-    ], spring);
-  }
+  animateTray(trayBefore, trayAfter);
   if (wasEmpty !== elements.referenceTray.classList.contains("is-empty")) {
     for (const part of elements.referenceTray.querySelectorAll(".tray-info, .tray-actions")) playMotion(part, [{ opacity: 0 }, { opacity: 1 }], { duration: 240, delay: 60, fill: "backwards" });
   }
   for (const [index, { node, before, after }] of items.entries()) {
     if (!before) {
-      playMotion(node, [{ opacity: 0, transform: "scale(.6)" }, { opacity: 1, transform: "scale(1)" }], { ...spring, delay: 40 + Math.min(index, 4) * 20, fill: "backwards" });
+      playMotion(node, [{ opacity: 0, transform: "scale(.6)" }, { opacity: 1, transform: "scale(1)" }], { ...SPRING, delay: 40 + Math.min(index, 4) * 20, fill: "backwards" });
     } else {
       const x = before.left - after.left, y = before.top - after.top;
-      if (Math.abs(x) > 1 || Math.abs(y) > 1) playMotion(node, [{ transform: `translate(${x}px,${y}px)` }, { transform: "translate(0,0)" }], spring);
+      if (Math.abs(x) > 1 || Math.abs(y) > 1) playMotion(node, [{ transform: `translate(${x}px,${y}px)` }, { transform: "translate(0,0)" }], SPRING);
     }
   }
 }
@@ -998,17 +1280,28 @@ async function copySelection(format = "image") {
   } catch (error) { showToast(error.message || "复制失败", true); await loadSelection(); }
   finally { state.copyingSelection = false; updateSelectionStatus(); }
 }
+const STALE_PREVIEW_MESSAGE = "原图已更新，请重新打开";
+function markPreviewStale() {
+  // Keep the viewed image, but never copy, drag or trash a replacement by ID.
+  state.previewStale = true;
+  clearTimeout(state.trashArmTimer);
+  state.trashArmedId = null;
+  elements.previewImage.onpointerdown = null;
+  elements.previewImage.ondragstart = event => event.preventDefault();
+  elements.previewMeta.textContent = STALE_PREVIEW_MESSAGE;
+}
 function updatePreviewControls() {
   if (!state.previewAsset) return;
   const armed = state.trashArmedId === state.previewAsset.id, trashing = state.trashingId === state.previewAsset.id;
   elements.previewDelete.textContent = trashing ? "删除中…" : armed ? "确认删除？" : "删除";
   elements.previewDelete.classList.toggle("is-armed", armed);
-  elements.previewDelete.disabled = Boolean(state.trashingId) || state.bulkTrashing;
+  elements.previewDelete.disabled = state.previewStale || Boolean(state.trashingId) || state.bulkTrashing;
+  elements.previewCopy.disabled = elements.previewCopyPath.disabled = state.previewStale;
   elements.previewDelete.setAttribute("aria-busy", String(trashing));
   const index = selectedIndex(state.previewAsset.id);
   elements.previewSelect.textContent = index >= 0 ? `已选为参考 ${index + 1} · 移除` : "加入参考";
   elements.previewSelect.setAttribute("aria-pressed", String(index >= 0));
-  elements.previewSelect.disabled = !state.selection || Boolean(state.selectionError);
+  elements.previewSelect.disabled = state.previewStale || !state.selection || Boolean(state.selectionError);
   const position = state.assets.findIndex(asset => asset.id === state.previewAsset.id);
   elements.previousPreview.disabled = position <= 0;
   elements.previewPosition.textContent = position >= 0 ? `${position + 1} / ${Math.max(state.total, state.assets.length)}` : "参考图预览";
@@ -1022,7 +1315,7 @@ function disarmTrash() {
 // Two presses on the same image: the first arms, the second moves it to the Trash.
 async function trashPreviewAsset() {
   const asset = state.previewAsset;
-  if (!asset || state.trashingId || state.bulkTrashing) return;
+  if (!asset || state.previewStale || state.trashingId || state.bulkTrashing) return;
   if (state.trashArmedId !== asset.id) {
     clearTimeout(state.trashArmTimer);
     state.trashArmedId = asset.id;
@@ -1040,9 +1333,10 @@ async function trashPreviewAsset() {
     if (result.status !== "trashed" || result.trashed?.[0]?.assetId !== asset.id) throw new Error("未收到删除确认，请刷新后查看");
     state.trashingId = null;
     forgetTrashed(new Set([asset.id]), result.total);
-    const next = neighbors.map(id => state.assets.find(item => item.id === id)).find(Boolean);
     showToast(`已移到${TRASH.name}：${result.trashed[0].title}`);
     if (state.previewAsset?.id === asset.id) {
+      const remaining = new Map(state.assets.map(item => [item.id, item]));
+      const next = remaining.get(neighbors.find(id => remaining.has(id)));
       if (next) void openPreview(next, 1); else void dismissPreview();
     }
   } catch (error) { showToast(error.message || "删除失败，请重试", true); }
@@ -1063,7 +1357,7 @@ function pickIndex(assetId) { return state.deletePicks.findIndex(asset => asset.
 function applyPickState(card) {
   const index = pickIndex(card.dataset.assetId);
   card.classList.toggle("is-picked", index >= 0);
-  card.querySelector(".pin-check").textContent = index >= 0 ? String(index + 1) : "";
+  setText(card.querySelector(".pin-check"), index >= 0 ? String(index + 1) : "");
 }
 function setDeleteMode(enabled) {
   if (state.bulkTrashing) return;
@@ -1083,7 +1377,8 @@ function togglePick(asset) {
   else state.deletePicks.push(asset);
   disarmBulkTrash(false);
   renderDeleteStack(); updateChrome();
-  for (const card of elements.content.querySelectorAll(".pin-card")) if (card.dataset.assetId === asset.id) pulseControl(card.querySelector(".pin-check"));
+  const card = pinCardById(asset.id);
+  if (card) pulseControl(card.querySelector(".pin-check"));
   pulseControl(elements.stackPile.querySelector(".stack-count"));
 }
 function stackThumb(asset, className) {
@@ -1091,89 +1386,157 @@ function stackThumb(asset, className) {
   frame.append(thumbnailImage(asset.id, asset.title));
   return frame;
 }
+function updateStackPile(picks) {
+  const pile = elements.stackPile;
+  const front = picks.slice(0, 3);
+  const key = front.map(asset => asset.id).join(" ");
+  const changed = pile.dataset.key !== key;
+  if (changed) {
+    pile.dataset.key = key;
+    pile.replaceChildren(...front.map((asset, index) => {
+      const layer = stackThumb(asset, "stack-thumb");
+      layer.style.setProperty("--layer", String(index));
+      return layer;
+    }), element("span", "stack-count"));
+  }
+  setText(pile.querySelector(".stack-count"), String(picks.length));
+  setAttr(pile, "aria-label", `已选 ${picks.length} 张待删除，点击展开`);
+  setAttr(pile, "title", "展开待删除图片");
+  return changed;
+}
+// A pick can be removed and added again while the strip is closing.
+// Preserve the surviving buttons, focus and decoded images by asset id.
+function updateStackList(picks) {
+  const list = elements.stackList;
+  const selected = new Set(picks.map(asset => asset.id));
+  const existing = new Map();
+  for (const item of [...list.children]) {
+    if (!selected.has(item.dataset.assetId)) item.remove();
+    else existing.set(item.dataset.assetId, item);
+  }
+  for (const [index, asset] of picks.entries()) {
+    let item = existing.get(asset.id);
+    if (!item) {
+      item = element("li", "stack-item");
+      item.dataset.assetId = asset.id;
+      const thumb = stackThumb(asset, "stack-thumb is-flat");
+      thumb.append(element("span", "selection-number"));
+      item.append(thumb, button("selection-remove", "×", `不删除：${asset.title}`, () => togglePick(asset)));
+    }
+    if (list.children[index] !== item) list.insertBefore(item, list.children[index] ?? null);
+    setText(item.querySelector(".selection-number"), String(index + 1));
+  }
+}
 function renderDeleteStack() {
-  for (const card of elements.content.querySelectorAll(".pin-card")) applyPickState(card);
+  syncPinNumbers("pickIds", state.deletePicks, applyPickState);
   const picks = state.deletePicks;
   if (!picks.length) state.stackOpen = false;
   elements.deleteStack.hidden = !state.deleteMode || !picks.length;
   elements.deleteStack.classList.toggle("is-open", state.stackOpen);
   elements.stackPile.hidden = state.stackOpen;
-  elements.stackStrip.hidden = !state.stackOpen;
-  // Collapsed: the first pick sits in front, later picks peek out to its right.
-  elements.stackPile.replaceChildren(...picks.slice(0, 3).map((asset, index) => {
-    const layer = stackThumb(asset, "stack-thumb");
-    layer.style.setProperty("--layer", String(index));
-    return layer;
-  }), element("span", "stack-count", String(picks.length)));
-  elements.stackPile.setAttribute("aria-label", `已选 ${picks.length} 张待删除，点击展开`);
-  elements.stackPile.title = "展开待删除图片";
-  elements.stackList.replaceChildren(...picks.map((asset, index) => {
-    const item = element("li", "stack-item");
-    item.dataset.assetId = asset.id;
-    const thumb = stackThumb(asset, "stack-thumb is-flat");
-    thumb.append(element("span", "selection-number", String(index + 1)));
-    item.append(thumb, button("selection-remove", "×", `不删除：${asset.title}`, () => togglePick(asset)));
-    return item;
-  }));
+  elements.stackStrip.hidden = !state.stackOpen && !elements.deleteStack.classList.contains("is-closing");
+  let thumbsChanged = state.stackOpen;
+  if (state.stackOpen) updateStackList(picks);
+  else {
+    thumbsChanged = updateStackPile(picks);
+    if (elements.stackStrip.hidden && elements.stackList.children.length) {
+      elements.stackList.replaceChildren();
+      thumbsChanged = true;
+    }
+  }
   elements.stackDelete.textContent = state.bulkTrashing ? "删除中…" : state.bulkArmed ? `确认删除 ${picks.length} 张？` : `删除 ${picks.length} 张`;
   elements.stackDelete.classList.toggle("is-armed", state.bulkArmed);
   elements.stackDelete.disabled = state.bulkTrashing;
   elements.stackDelete.setAttribute("aria-busy", String(state.bulkTrashing));
   elements.deleteStack.inert = state.bulkTrashing;
-  hydrateThumbnails();
+  if (thumbsChanged) hydrateThumbnails();
 }
 // Collapsing lifts the strip out of flow so the pile can fade in beneath it
 // while the cards slide back into the front of the pile.
 let stackCloseToken = 0;
+// Capture the actual in-flight poses before cancelling any effect. This keeps
+// a quick reversal continuous and lets us measure the tiles at rest afterwards.
+function interruptStack() {
+  const previous = new Map();
+  const motions = elements.stackStrip.getAnimations({ subtree: true });
+  for (const { effect: { target } } of motions) {
+    const { opacity, transform } = getComputedStyle(target);
+    previous.set(target, { opacity, transform });
+  }
+  for (const animation of motions) animation.cancel();
+  return previous;
+}
+function visibleStackItems() {
+  const list = elements.stackList, bounds = list.getBoundingClientRect();
+  const visible = [];
+  for (const node of list.children) {
+    const box = node.getBoundingClientRect();
+    if (box.left >= bounds.right) break;
+    if (box.right > bounds.left) visible.push({ node, box });
+  }
+  return visible;
+}
 function finishStackClose(token) {
   if (token !== stackCloseToken) return;
-  // The fades fill forwards, so they outlive playMotion's bookkeeping.
-  for (const node of [elements.stackStrip, elements.stackStrip.querySelector(".stack-actions")]) for (const animation of node.getAnimations()) animation.cancel();
+  // Remove forwards-filled effects before the same buttons can be shown again.
+  for (const animation of elements.stackStrip.getAnimations({ subtree: true })) animation.cancel();
   elements.deleteStack.classList.remove("is-closing");
   elements.stackStrip.style.width = "";
   elements.stackStrip.hidden = !state.stackOpen;
+  if (!state.stackOpen && elements.stackList.children.length) {
+    elements.stackList.replaceChildren();
+    hydrateThumbnails();
+  }
 }
-function collapseStack() {
+function collapseStack(previous) {
   const token = ++stackCloseToken;
-  const strip = elements.stackStrip, scroll = elements.stackList.scrollLeft;
+  const strip = elements.stackStrip;
   const width = strip.hidden ? 0 : strip.getBoundingClientRect().width;
+  const animate = width && state.deletePicks.length && !reducedMotion?.matches;
+  if (animate) {
+    strip.style.width = `${width}px`;
+    elements.deleteStack.classList.add("is-closing");
+  }
   renderDeleteStack();
   elements.stackPile.focus({ preventScroll: true });
-  if (!width || !state.deletePicks.length || reducedMotion?.matches) { finishStackClose(token); return; }
-  strip.style.width = `${width}px`; strip.hidden = false;
-  elements.deleteStack.classList.add("is-closing");
-  elements.stackList.scrollLeft = scroll;
+  if (!animate) { finishStackClose(token); return; }
   // Land each card on the front pile card (82×112 at 0,6 inside the pile).
   const pile = elements.stackPile.getBoundingClientRect();
-  const items = [...elements.stackList.children];
-  items.forEach((node, index) => {
-    const box = node.getBoundingClientRect();
+  const items = visibleStackItems();
+  items.forEach(({ node, box }, index) => {
     const dx = pile.left + 41 - (box.left + box.width / 2), dy = pile.top + 62 - (box.top + box.height / 2);
-    playMotion(node, [{ opacity: 1, transform: "none" }, { opacity: 1, offset: .55 }, { opacity: 0, transform: `translate(${dx}px, ${dy}px) scale(1.25)` }], { duration: 300, delay: Math.min(index, 8) * 16, easing: "cubic-bezier(.4,0,.2,1)", fill: "forwards" });
+    const start = previous.get(node) ?? { opacity: 1, transform: "none" };
+    playMotion(node, [start, { opacity: start.opacity, offset: .55 }, { opacity: 0, transform: `translate(${dx}px, ${dy}px) scale(1.25)` }], { duration: 190, delay: Math.min(index, 4) * 10, easing: "cubic-bezier(.4,0,.2,1)", fill: "both" });
   });
-  playMotion(strip.querySelector(".stack-actions"), [{ opacity: 1 }, { opacity: 0 }], { duration: 120, fill: "forwards" });
+  const actions = strip.querySelector(".stack-actions");
+  playMotion(actions, [{ opacity: previous.get(actions)?.opacity ?? 1 }, { opacity: 0 }], { duration: 120, fill: "forwards" });
   [...elements.stackPile.children].forEach((node, index) => {
-    playMotion(node, [{ opacity: 0, translate: "-12px 4px" }, { opacity: 1, translate: "0 0" }], { duration: 260, delay: 140 + index * 30, fill: "backwards" });
+    playMotion(node, [{ opacity: 0, translate: "-12px 4px" }, { opacity: 1, translate: "0 0" }], { duration: 160, delay: (previous.has(strip) ? 0 : 75) + index * 12, fill: "backwards" });
   });
-  const fade = playMotion(strip, [{ opacity: 1 }, { opacity: 1, offset: .5 }, { opacity: 0 }], { duration: 300 + Math.min(items.length - 1, 8) * 16, easing: "ease-out", fill: "forwards" });
+  const opacity = previous.get(strip)?.opacity ?? 1;
+  const fade = playMotion(strip, [{ opacity }, { opacity, offset: .4 }, { opacity: 0 }], { duration: 230, easing: "ease-out", fill: "forwards" });
   if (!fade) { finishStackClose(token); return; }
   fade.finished.then(() => finishStackClose(token), () => finishStackClose(token));
 }
 function setStackOpen(open) {
+  const previous = interruptStack();
   state.stackOpen = open && state.deletePicks.length > 0;
   disarmBulkTrash(false);
-  if (!state.stackOpen) { collapseStack(); return; }
+  if (!state.stackOpen) { collapseStack(previous); return; }
   finishStackClose(++stackCloseToken);
   const anchor = elements.deleteStack.getBoundingClientRect().right;
   renderDeleteStack();
-  elements.stackList.scrollLeft = 0;
-  // Fan out from the pile toward the left; the nearest card lands first.
-  const items = [...elements.stackList.children];
-  items.forEach((node, index) => {
-    const offset = anchor - node.getBoundingClientRect().right;
-    playMotion(node, [{ opacity: 0, transform: `translateX(${offset}px) scale(.85)` }, { opacity: 1, transform: "translateX(0) scale(1)" }], { duration: 280, delay: (items.length - 1 - index) * 22, fill: "backwards" });
+  if (!previous.size) elements.stackList.scrollLeft = 0;
+  // Stagger only visible tiles. A hundred picks must open as fast as three.
+  const items = visibleStackItems();
+  items.forEach(({ node, box }, index) => {
+    const offset = anchor - box.right;
+    const start = previous.get(node) ?? { opacity: 0, transform: `translateX(${offset}px) scale(.85)` };
+    playMotion(node, [start, { opacity: 1, transform: "translateX(0) scale(1)" }], { duration: 270, delay: previous.has(node) ? 0 : Math.min(items.length - 1 - index, 4) * 15, easing: SPRING.easing, fill: "backwards" });
   });
-  playMotion(elements.stackStrip, [{ opacity: 0 }, { opacity: 1 }], { duration: 160 });
+  const strip = elements.stackStrip, actions = strip.querySelector(".stack-actions");
+  playMotion(strip, [{ opacity: previous.get(strip)?.opacity ?? 0 }, { opacity: 1 }], { duration: 160 });
+  if (previous.has(actions)) playMotion(actions, [{ opacity: previous.get(actions).opacity }, { opacity: 1 }], { duration: 120 });
   elements.stackDelete.focus({ preventScroll: true });
 }
 function disarmBulkTrash(render = true) {
@@ -1206,6 +1569,7 @@ async function trashPicks() {
   }
 }
 function bindPreviewOriginal(original) {
+  if (state.previewStale) return;
   const image = elements.previewImage;
   image.onpointerdown = event => { if (!zoom.active && event.button === 0) stageOriginalDrag(original); };
   image.ondragstart = event => {
@@ -1228,29 +1592,70 @@ async function reconnectPreview() {
       if (!entries.some(entry => entry.status === "ready" && sameFile(entry, asset))) return;
       original = await api(`/api/original-links/${asset.id}`);
     }
-    if (!original || generation !== state.previewGeneration || !elements.previewDialog.open) return;
+    if (!original || state.previewStale || generation !== state.previewGeneration || !elements.previewDialog.open) return;
     bindPreviewOriginal(original);
     elements.previewImage.src = original.url;
   } catch { /* The decoded image remains usable while offline. */ }
+}
+// Bridge the decode gap with a bounded copy of this pin's already loaded
+// thumbnail. Never keep the previous image on screen under a new title.
+const previewPlaceholder = document.querySelector("#previewPlaceholder");
+function clearPreviewPlaceholder() {
+  if (previewPlaceholder.hidden && previewPlaceholder.width === 1 && previewPlaceholder.height === 1) return;
+  previewPlaceholder.hidden = true;
+  previewPlaceholder.width = previewPlaceholder.height = 1;
+}
+function releasePreviewImage() {
+  const image = elements.previewImage;
+  image.hidden = true;
+  image.onpointerdown = image.ondragstart = image.onload = image.onerror = null;
+  image.removeAttribute("src");
+  clearPreviewPlaceholder();
+}
+function showPreviewPlaceholder(asset) {
+  if (asset.status && asset.status !== "ready") return false;
+  const source = pinCardById(asset.id)?.querySelector(".preview-trigger img.is-loaded");
+  if (!source?.complete || !source.naturalWidth || !source.naturalHeight) return false;
+  try {
+    const context = previewPlaceholder.getContext("2d");
+    if (!context) return false;
+    const scale = Math.min(1, 384 / Math.max(source.naturalWidth, source.naturalHeight));
+    previewPlaceholder.width = Math.max(1, Math.round(source.naturalWidth * scale));
+    previewPlaceholder.height = Math.max(1, Math.round(source.naturalHeight * scale));
+    previewPlaceholder.style.setProperty("--preview-ratio", String(source.naturalWidth / source.naturalHeight));
+    context.drawImage(source, 0, 0, previewPlaceholder.width, previewPlaceholder.height);
+    previewPlaceholder.hidden = false;
+    return true;
+  } catch {
+    // A discarded thumbnail must never block loading the full original.
+    clearPreviewPlaceholder();
+    return false;
+  }
+}
+function animatePreview(wasOpen, direction) {
+  const stage = elements.previewStage;
+  if (wasOpen) playMotion(stage, [{ opacity: 0, translate: `${direction * 12}px 0` }, { opacity: 1, translate: "0 0" }], { duration: 165 });
+  else playMotion(stage, [{ opacity: 0, scale: .96 }, { opacity: 1, scale: 1 }], SPRING);
 }
 async function openPreview(asset, direction = 0) {
   const wasOpen = elements.previewDialog.open;
   if (state.previewClosing) nodeMotions.get(elements.previewDialog)?.cancel();
   state.previewCloseToken += 1; state.previewClosing = false;
-  nodeMotions.get(elements.previewImage)?.cancel();
+  nodeMotions.get(elements.previewStage)?.cancel();
   if (state.trashArmedId !== asset.id) { clearTimeout(state.trashArmTimer); state.trashArmedId = null; }
-  state.previewAsset = asset;
+  state.previewAsset = asset; state.previewStale = false;
   const generation = ++state.previewGeneration;
   state.previewController?.abort();
   state.previewController = new AbortController();
   if (state.previewUrl) URL.revokeObjectURL(state.previewUrl);
   state.previewUrl = null;
-  elements.previewImage.hidden = true; elements.previewImage.removeAttribute("src");
+  releasePreviewImage();
   resetZoom();
   elements.previewImage.alt = displayTitle(asset) || asset.boardTitle;
   document.querySelector("#previewFeedback").textContent = "";
   elements.previewTitle.textContent = displayTitle(asset) || `${asset.boardTitle} · 未命名 Pin`;
   elements.previewMeta.textContent = `${asset.boardTitle} · ${asset.extension.slice(1).toUpperCase()} · ${formatBytes(asset.size)}`;
+  if (asset.status && asset.status !== "ready") markPreviewStale();
   elements.previewStage.setAttribute("aria-busy", "true");
   elements.previewMessage.textContent = "正在读取原图…"; elements.previewMessage.hidden = false;
   updatePreviewControls(); updateCopyState(asset.id);
@@ -1258,7 +1663,14 @@ async function openPreview(asset, direction = 0) {
     elements.previewDialog.showModal();
     playMotion(elements.previewDialog, [{ opacity: 0 }, { opacity: 1 }], { duration: 180 });
   }
+  if (state.previewStale) {
+    elements.previewStage.removeAttribute("aria-busy");
+    elements.previewMessage.textContent = "这张参考图已变化或不可用，请重新选择。";
+    return;
+  }
   try {
+    const shown = showPreviewPlaceholder(asset);
+    if (shown) animatePreview(wasOpen, direction);
     let url;
     if (sidepanelParent) {
       const original = asset.original ?? await api(`/api/original-links/${asset.id}`, { signal: state.previewController.signal });
@@ -1273,24 +1685,24 @@ async function openPreview(asset, direction = 0) {
     elements.previewImage.onload = () => {
       if (generation !== state.previewGeneration) return;
       const image = elements.previewImage;
+      const entering = image.hidden;
       image.style.setProperty("--preview-ratio", String(image.naturalWidth / image.naturalHeight));
       elements.previewStage.removeAttribute("aria-busy");
+      clearPreviewPlaceholder();
       image.hidden = false; elements.previewMessage.hidden = true;
-      if (wasOpen) {
-        playMotion(image, [{ opacity: 0, translate: `${direction * 12}px 0` }, { opacity: 1, translate: "0 0" }], { duration: 180 });
-      } else {
-        playMotion(image, [{ opacity: 0, scale: .96 }, { opacity: 1, scale: 1 }], SPRING);
-      }
+      if (!shown && entering) animatePreview(wasOpen, direction);
     };
     elements.previewImage.onerror = () => {
       if (generation !== state.previewGeneration) return;
       elements.previewStage.removeAttribute("aria-busy");
+      clearPreviewPlaceholder(); elements.previewMessage.hidden = false;
       elements.previewImage.hidden = true; elements.previewMessage.textContent = "浏览器无法显示这张原图，你仍可加入参考或复制路径。";
     };
     elements.previewImage.src = url;
   } catch (error) {
     if (generation !== state.previewGeneration) return;
     elements.previewStage.removeAttribute("aria-busy");
+    clearPreviewPlaceholder();
     elements.previewMessage.textContent = error.message || "原图暂时不可读";
   }
 }
@@ -1307,14 +1719,28 @@ async function navigatePreview(offset) {
 }
 // Double-click (or the Z key) zooms the original to its natural size around the
 // pointer; drag to pan while zoomed. Navigating or closing resets the view.
-const zoom = { active: false, x: 0, y: 0, scale: 1, drag: null };
+const zoom = { active: false, x: 0, y: 0, scale: 1, drag: null, frame: null };
 function applyZoom(animate = true) {
-  const image = elements.previewImage;
-  elements.previewStage.classList.toggle("is-zoomed", zoom.active);
-  image.style.transition = animate ? "transform 320ms cubic-bezier(.22,1,.36,1)" : "none";
+  const image = elements.previewImage, stage = elements.previewStage;
+  const from = animate && !reducedMotion?.matches ? getComputedStyle(image).transform : null;
+  nodeMotions.get(image)?.cancel();
+  stage.classList.toggle("is-zoomed", zoom.active);
+  stage.classList.remove("is-unzooming");
   image.style.transform = zoom.active ? `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.scale})` : "";
+  if (!from) return;
+  const motion = playMotion(image, [{ transform: from }, { transform: image.style.transform || "none" }], { ...SPRING, duration: 280 });
+  if (motion && !zoom.active) {
+    stage.classList.add("is-unzooming");
+    const clear = () => { if (!nodeMotions.has(image)) stage.classList.remove("is-unzooming"); };
+    motion.finished.then(clear, clear);
+  }
 }
-function resetZoom() { zoom.active = false; zoom.x = zoom.y = 0; zoom.scale = 1; zoom.drag = null; applyZoom(false); }
+function resetZoom(animate = false) {
+  if (zoom.frame !== null) cancelAnimationFrame(zoom.frame);
+  zoom.frame = null; zoom.active = false; zoom.x = zoom.y = 0; zoom.scale = 1; zoom.drag = null;
+  elements.previewStage.classList.remove("is-panning");
+  applyZoom(animate);
+}
 function clampZoom() {
   const stage = elements.previewStage.getBoundingClientRect(), image = elements.previewImage;
   const width = image.offsetWidth * zoom.scale, height = image.offsetHeight * zoom.scale;
@@ -1324,7 +1750,8 @@ function clampZoom() {
 function toggleZoom(clientX, clientY) {
   const image = elements.previewImage;
   if (image.hidden || !image.naturalWidth) return;
-  if (zoom.active) { resetZoom(); applyZoom(true); return; }
+  nodeMotions.get(elements.previewStage)?.cancel();
+  if (zoom.active) { resetZoom(true); return; }
   if (document.activeElement?.matches(".preview-nav")) elements.previewDialog.focus({ preventScroll: true });
   const fitScale = image.offsetWidth / image.naturalWidth;
   zoom.scale = Math.max(2, 1 / fitScale);
@@ -1342,14 +1769,23 @@ elements.previewImage.addEventListener("pointerdown", event => {
   elements.previewImage.setPointerCapture?.(event.pointerId);
   elements.previewStage.classList.add("is-panning");
 });
+function schedulePan() {
+  if (zoom.frame !== null) return;
+  zoom.frame = requestAnimationFrame(() => {
+    zoom.frame = null;
+    if (!zoom.active) return;
+    clampZoom(); applyZoom(false);
+  });
+}
 elements.previewImage.addEventListener("pointermove", event => {
   if (!zoom.drag) return;
   zoom.x = event.clientX - zoom.drag.x; zoom.y = event.clientY - zoom.drag.y;
-  clampZoom(); applyZoom(false);
+  schedulePan();
 });
-for (const type of ["pointerup", "pointercancel"]) elements.previewImage.addEventListener(type, () => {
+for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) elements.previewImage.addEventListener(type, () => {
   zoom.drag = null; elements.previewStage.classList.remove("is-panning");
 });
+window.addEventListener("resize", () => { if (zoom.active) schedulePan(); });
 async function dismissPreview() {
   if (!elements.previewDialog.open || state.previewClosing) return;
   state.previewClosing = true;
@@ -1406,10 +1842,10 @@ const sortMenu = (() => {
   const options = () => [...(elements.sortSelect?.options ?? [])];
   function sync() {
     const current = options().find(option => option.value === elements.sortSelect.value);
-    if (label && current) label.textContent = current.textContent;
+    if (current) setText(label, current.textContent);
     if (trigger) {
-      trigger.disabled = Boolean(elements.sortSelect.disabled);
-      trigger.setAttribute("aria-label", `素材排序：${current?.textContent ?? ""}`);
+      setProperty(trigger, "disabled", Boolean(elements.sortSelect.disabled));
+      setAttr(trigger, "aria-label", `素材排序：${current?.textContent ?? ""}`);
     }
     if (trigger?.disabled && open) close(false);
   }
@@ -1426,14 +1862,19 @@ const sortMenu = (() => {
   }
   function show() {
     if (!list || trigger.disabled) return;
+    const start = closing ? currentStyle() : { opacity: 0, transform: "translateY(-6px) scale(.92)" };
     closing?.cancel(); closing = null;
     render();
     list.hidden = false; open = true;
     root.classList.add("is-open");
     trigger.setAttribute("aria-expanded", "true");
-    playMotion(list, [{ opacity: 0, transform: "translateY(-6px) scale(.92)", filter: "blur(2px)" }, { opacity: 1, transform: "none", filter: "none" }], { duration: SPRING.duration, easing: SPRING.easing });
+    playMotion(list, [start, { opacity: 1, transform: "none" }], SPRING);
     [...list.children].forEach((item, index) => playMotion(item, [{ opacity: 0, transform: "translateY(-4px)" }, { opacity: 1, transform: "none" }], { duration: 240, delay: 40 + index * 30, fill: "backwards" }));
     (list.querySelector('[aria-selected="true"]') ?? list.firstElementChild)?.focus({ preventScroll: true });
+  }
+  function currentStyle() {
+    const { opacity, transform } = getComputedStyle(list);
+    return { opacity, transform };
   }
   function close(returnFocus = true) {
     if (!open) return;
@@ -1441,10 +1882,15 @@ const sortMenu = (() => {
     root.classList.remove("is-open");
     trigger.setAttribute("aria-expanded", "false");
     if (returnFocus) trigger.focus({ preventScroll: true });
-    const animation = playMotion(list, [{ opacity: 1, transform: "none" }, { opacity: 0, transform: "translateY(-4px) scale(.96)" }], { duration: 140, easing: "cubic-bezier(.4,0,1,1)", fill: "forwards" });
+    const animation = playMotion(list, [currentStyle(), { opacity: 0, transform: "translateY(-4px) scale(.96)" }], { duration: 140, easing: "cubic-bezier(.4,0,1,1)", fill: "forwards" });
     if (!animation) { list.hidden = true; return; }
     closing = animation;
-    animation.finished.then(() => { if (!open) { list.hidden = true; animation.cancel(); } }, () => {});
+    const hide = () => {
+      if (open || closing !== animation) return;
+      closing = null; list.hidden = true; animation.cancel();
+    };
+    // Enabling reduced motion can cancel an in-flight exit.
+    animation.finished.then(hide, hide);
   }
   function choose(value) {
     const changed = value !== elements.sortSelect.value;
@@ -1504,7 +1950,7 @@ function undoClearReferences() {
 elements.clearSelection.addEventListener("click", clearReferences);
 document.addEventListener("keydown", event => {
   if (event.target?.closest?.("input, textarea, select, [contenteditable=''], [contenteditable='true']")) return;
-  if (event.key === "Escape" && !event.repeat && !state.deleteMode && !elements.previewDialog.open && !sortMenu.open && !document.querySelector(".help-menu[open]")) {
+  if (event.key === "Escape" && !event.repeat && !state.deleteMode && !elements.previewDialog.open && !sortMenu.open && !helpMenu?.open) {
     if (state.selection?.entries.length) { event.preventDefault(); clearReferences(); }
     return;
   }
@@ -1559,56 +2005,52 @@ elements.previewDialog.addEventListener("keydown", event => {
 elements.previewDialog.addEventListener("close", () => {
   if (elements.previewDialog.open) return;
   state.previewClosing = false;
-  state.previewGeneration += 1; state.previewAsset = null;
+  state.previewGeneration += 1; state.previewAsset = null; state.previewStale = false;
   clearTimeout(state.trashArmTimer); state.trashArmedId = null;
   state.previewController?.abort(); state.previewController = null;
   if (state.previewUrl) URL.revokeObjectURL(state.previewUrl);
-  state.previewUrl = null; elements.previewImage.removeAttribute("src");
+  state.previewUrl = null; releasePreviewImage();
+  elements.previewStage.removeAttribute("aria-busy");
+  nodeMotions.get(elements.previewStage)?.cancel();
   resetZoom();
 });
 // Scrolling down tucks the title and tabs away and keeps the search field pinned;
 // any upward scroll brings them back. Never hides near the top or while typing.
 const chrome = document.querySelector(".panel-chrome");
+const helpMenu = document.querySelector(".help-menu");
 let lastScrollY = 0;
 function measureChrome() {
   if (!chrome?.getBoundingClientRect) return;
   const collapse = Math.max(0, (elements.browseTools?.offsetTop ?? 0) - 10);
-  document.documentElement.style.setProperty("--chrome-collapse", `${collapse}px`);
+  chrome.style.setProperty("--chrome-collapse", `${collapse}px`);
 }
 function updateChromeVisibility() {
   const y = window.scrollY ?? 0, delta = y - lastScrollY;
-  const busy = document.activeElement === elements.searchInput || document.querySelector(".help-menu[open]");
-  if (y < 120 || busy || delta < -6) document.body.classList.remove("chrome-tucked");
-  else if (delta > 6) document.body.classList.add("chrome-tucked");
+  const busy = document.activeElement === elements.searchInput || helpMenu?.open;
+  if (y < 120 || busy || delta < -6) document.body.classList.toggle("chrome-tucked", false);
+  else if (delta > 6) document.body.classList.toggle("chrome-tucked", true);
   document.body.classList.toggle("is-scrolled", y > 4);
   if (Math.abs(delta) > 6 || y < 120) lastScrollY = y;
 }
 window.addEventListener("scroll", updateChromeVisibility, { passive: true });
 elements.searchInput.addEventListener("focus", () => document.body.classList.remove("chrome-tucked"));
 if (typeof ResizeObserver !== "undefined" && chrome) new ResizeObserver(measureChrome).observe(chrome);
-// The dock's height feeds the page's bottom padding and the toast offset. Apply it once
-// the dock settles, and only to those two elements: a custom property on :root
-// restyled every card on every animation frame.
+// The dock's layout height is stable during the reveal. Update only the two
+// affected offsets and let delete mode use its own spacing while the dock hides.
 const appShell = document.querySelector(".app-shell");
-let appliedTrayHeight = null, trayHeightPending = false;
+let appliedTrayHeight = null;
 function applyTrayHeight() {
   const tray = elements.referenceTray;
-  const running = tray.getAnimations?.().filter(animation => animation.playState === "running") ?? [];
-  if (running.length) {
-    if (trayHeightPending) return;
-    trayHeightPending = true;
-    Promise.all(running.map(animation => animation.finished.catch(() => {}))).then(() => { trayHeightPending = false; applyTrayHeight(); });
-    return;
-  }
-  const height = Math.round(tray.getBoundingClientRect().height);
+  const height = tray.hidden ? null : Math.round(tray.getBoundingClientRect().height);
   if (height === appliedTrayHeight) return;
   appliedTrayHeight = height;
-  if (appShell?.style) appShell.style.paddingBottom = `${height + 22}px`;
-  if (elements.toast?.style) elements.toast.style.bottom = `${height + 30}px`;
+  if (appShell?.style) appShell.style.paddingBottom = height === null ? "" : `${height + 22}px`;
+  if (elements.toast?.style) elements.toast.style.bottom = height === null ? "" : `${height + 30}px`;
 }
 if (typeof ResizeObserver !== "undefined") new ResizeObserver(applyTrayHeight).observe(elements.referenceTray);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) schedulePoll(0); });
 window.addEventListener("beforeunload", () => {
+  thumbnailCleanup?.disconnect();
   thumbnailObserver?.disconnect();
   originalObserver?.disconnect();
   for (const url of state.thumbnailUrls.values()) URL.revokeObjectURL(url);
