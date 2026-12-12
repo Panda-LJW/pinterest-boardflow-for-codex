@@ -107,6 +107,7 @@ function report(job, item = null) {
   const payload = { type: "pinterestInboxDownloadProgress", status: publicJob(job) };
   if (item) payload.item = item;
   sendToTab(job.tabId, payload);
+  if (payload.status.done) jobs.delete(job.jobId);
 }
 
 // MV3 service workers stop after ~30s without extension events. A long board
@@ -127,13 +128,14 @@ function persistQueue() {
   const store = chrome.storage?.session;
   if (!store) return;
   const pendingJobs = [...jobs.values()].filter((job) => job.pending > 0 && !job.cancelled);
-  const items = currentItem ? [currentItem, ...queue] : [...queue];
+  const items = currentItem && !jobs.get(currentItem.jobId)?.cancelled ? [currentItem, ...queue] : queue;
   try {
     const write = store.set({ queueState: { jobs: pendingJobs, items: items.map(({ jobId, asset }) => ({ jobId, asset })) } });
     write?.catch?.(() => {});
   } catch { /* session storage unavailable */ }
 }
 
+let restoring = Boolean(chrome.storage?.session);
 const restoreReady = (async () => {
   const store = chrome.storage?.session;
   if (!store) return;
@@ -145,6 +147,7 @@ const restoreReady = (async () => {
     for (const item of queueState.items) if (jobs.get(item.jobId)?.pending > 0 && validAsset(item.asset)) restoredItems.push(item);
     queue.unshift(...restoredItems);
   } catch { /* nothing to restore */ }
+  finally { restoring = false; }
 })();
 
 async function rememberSaved(asset) {
@@ -374,6 +377,8 @@ function validAsset(asset) {
 
 function enqueue(message, tabId) {
   const jobId = String(message.jobId || crypto.randomUUID());
+  const existing = jobs.get(jobId);
+  if (existing) return publicJob(existing);
   const uniqueAssets = new Map();
   let skipped = Number.isInteger(message.skipped) && message.skipped > 0 ? message.skipped : 0;
   for (const asset of Array.isArray(message.assets) ? message.assets : []) {
@@ -441,14 +446,16 @@ chrome.contextMenus.onClicked.addListener(async info => {
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (message?.type === "pinterestInboxEnqueue") {
-    sendResponse({ ok: true, status: enqueue(message, sender.tab?.id) });
-    return false;
+  const adding = message?.type === "pinterestInboxEnqueue";
+  if (!adding && message?.type !== "pinterestInboxCancel") return false;
+  const respond = () => sendResponse({ ok: true, status: adding ? enqueue(message, sender.tab?.id) : cancelJob(message.jobId) });
+  // A message can wake the worker. Don't overwrite its saved queue or reject
+  // cancellation of a job whose record hasn't arrived from storage yet.
+  if (restoring) {
+    void restoreReady.then(respond);
+    return true;
   }
-  if (message?.type === "pinterestInboxCancel") {
-    sendResponse({ ok: true, status: cancelJob(message.jobId) });
-    return false;
-  }
+  respond();
   return false;
 });
 

@@ -117,6 +117,7 @@ var execFileAsync = promisify(execFile);
 var IMAGE_EXTENSIONS = /* @__PURE__ */ new Set([".avif", ".gif", ".jpeg", ".jpg", ".png", ".webp"]);
 var RECONCILE_INTERVAL_MS = 1e4;
 var WATCH_DEBOUNCE_MS = 250;
+var titleOrder = new Intl.Collator("zh-CN", { numeric: true });
 function hash(value) {
   return createHash("sha256").update(value).digest("hex");
 }
@@ -156,8 +157,14 @@ function parseInboxFilename(fileName) {
     extension
   };
 }
+function missingFile(error62) {
+  return error62?.code === "ENOENT";
+}
 async function walkImages(root, directory = root) {
-  const entries = await readdir(directory, { withFileTypes: true });
+  const entries = await readdir(directory, { withFileTypes: true }).catch((error62) => {
+    if (directory !== root && missingFile(error62)) return [];
+    throw error62;
+  });
   const paths = [];
   for (const entry of entries) {
     if (entry.name.startsWith(".")) continue;
@@ -314,7 +321,7 @@ var InboxService = class {
   reconcileIntervalMs;
   trashFile;
   assets = /* @__PURE__ */ new Map();
-  dimensions = /* @__PURE__ */ new Map();
+  lastListing;
   version = 0;
   watchers = [];
   reconcileTimer = null;
@@ -347,26 +354,34 @@ var InboxService = class {
   async start() {
     if (this.watcherStatus !== "stopped") return;
     this.watcherStatus = "starting";
-    await mkdir(this.inboxRoot, { recursive: true });
-    await mkdir(this.stagingRoot, { recursive: true });
-    await mkdir(this.cacheRoot, { recursive: true });
-    await this.reconcile();
+    try {
+      await mkdir(this.inboxRoot, { recursive: true });
+      await mkdir(this.stagingRoot, { recursive: true });
+      await mkdir(this.cacheRoot, { recursive: true });
+      await this.reconcile();
+    } catch (error62) {
+      this.watcherStatus = "stopped";
+      throw error62;
+    }
+    if (this.watcherStatus !== "starting") return;
     this.startWatchers();
     this.reconcileTimer = setInterval(() => {
       void this.reconcile().catch(() => {
-        this.watcherStatus = "degraded";
       });
     }, this.reconcileIntervalMs);
     this.reconcileTimer.unref();
   }
   startWatchers() {
+    for (const watcher of this.watchers.splice(0)) watcher.close();
     let degraded = false;
     for (const root of /* @__PURE__ */ new Set([this.inboxRoot, this.stagingRoot])) {
       try {
         const watcher = watch(root, { recursive: true }, () => this.scheduleReconcile());
-        watcher.on("error", () => {
-          this.watcherStatus = "degraded";
-        });
+        const lost = () => {
+          if (this.watchers.includes(watcher)) this.watcherStatus = "degraded";
+        };
+        watcher.on("error", lost);
+        watcher.on("close", lost);
         this.watchers.push(watcher);
       } catch {
         degraded = true;
@@ -379,7 +394,6 @@ var InboxService = class {
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = null;
       void this.reconcile().catch(() => {
-        this.watcherStatus = "degraded";
       });
     }, WATCH_DEBOUNCE_MS);
     this.debounceTimer.unref();
@@ -395,7 +409,11 @@ var InboxService = class {
         await this.drainStaging();
         await this.scan();
       } while (this.reconcileQueued);
-    })().finally(() => {
+      if (this.watcherStatus === "degraded") this.startWatchers();
+    })().catch((error62) => {
+      if (this.watcherStatus === "watching") this.watcherStatus = "degraded";
+      throw error62;
+    }).finally(() => {
       this.reconcilePromise = null;
     });
     return this.reconcilePromise;
@@ -451,8 +469,7 @@ var InboxService = class {
               break;
             }
           } catch (error62) {
-            const code = error62 && typeof error62 === "object" && "code" in error62 ? String(error62.code) : "";
-            if (code !== "ENOENT") throw error62;
+            if (!missingFile(error62)) throw error62;
             break;
           }
           renamedForConflict = true;
@@ -491,20 +508,23 @@ var InboxService = class {
   async performScan() {
     await mkdir(this.inboxRoot, { recursive: true });
     const files = await walkImages(this.inboxRoot);
-    const records = await mapWithConcurrency(files, 12, async (sourcePath) => {
-      const fileStat = await stat(sourcePath);
+    const scanned = await mapWithConcurrency(files, 12, async (sourcePath) => {
+      const fileStat = await stat(sourcePath).catch((error62) => {
+        if (missingFile(error62)) return null;
+        throw error62;
+      });
+      if (!fileStat?.isFile()) return null;
       const sourceRelativePath = normalizeRelativePath(relative(this.inboxRoot, sourcePath));
+      const id = hash(sourceRelativePath).slice(0, 24);
+      const signature = hash(`${sourceRelativePath}:${fileStat.size}:${fileStat.mtimeMs}`).slice(0, 16);
+      const previous = this.assets.get(id);
+      if (previous?.signature === signature) return previous;
       const segments = sourceRelativePath.split("/");
       const boardSlug = segments.length > 1 ? segments[0] ?? "unsorted" : "unsorted";
       const parsed = parseInboxFilename(basename(sourcePath));
-      const signature = hash(`${sourceRelativePath}:${fileStat.size}:${fileStat.mtimeMs}`).slice(0, 16);
-      let dimensions = this.dimensions.get(signature);
-      if (dimensions === void 0) {
-        dimensions = await readImageHeader(sourcePath, fileStat.size).then((header) => header.dimensions).catch(() => null);
-        this.dimensions.set(signature, dimensions);
-      }
+      const dimensions = await readImageHeader(sourcePath, fileStat.size).then((header) => header.dimensions).catch(() => null);
       return {
-        id: hash(sourceRelativePath).slice(0, 24),
+        id,
         pinId: parsed.pinId,
         boardId: boardSlug,
         boardTitle: humanizeSlug(boardSlug),
@@ -519,14 +539,12 @@ var InboxService = class {
         signature
       };
     });
-    records.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
-    const nextAssets = new Map(records.map((record2) => [record2.id, record2]));
-    const previousSignature = [...this.assets.values()].map((item) => item.signature).sort().join(":");
-    const nextSignature = records.map((item) => item.signature).sort().join(":");
-    if (previousSignature !== nextSignature) this.version += 1;
-    this.assets = nextAssets;
-    const liveSignatures = new Set(records.map((item) => item.signature));
-    for (const signature of this.dimensions.keys()) if (!liveSignatures.has(signature)) this.dimensions.delete(signature);
+    const records = scanned.filter((item) => item !== null);
+    if (records.length !== this.assets.size || records.some((item) => this.assets.get(item.id) !== item)) {
+      records.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+      this.assets = new Map(records.map((record2) => [record2.id, record2]));
+      this.version += 1;
+    }
     this.refreshedAt = (/* @__PURE__ */ new Date()).toISOString();
   }
   getAsset(assetId) {
@@ -552,7 +570,6 @@ var InboxService = class {
     await this.trashFile(asset.sourcePath);
     if (existsSync(asset.sourcePath)) throw new Error("\u539F\u56FE\u4ECD\u5728\u7D20\u6750\u5E93\u4E2D\uFF0C\u672A\u80FD\u79FB\u5230\u5E9F\u7EB8\u7BD3");
     if (this.assets.delete(asset.id)) this.version += 1;
-    this.dimensions.delete(asset.signature);
     await rm(join2(this.cacheRoot, `${asset.id}-${asset.signature}.jpg`), { force: true });
     return asset;
   }
@@ -590,19 +607,29 @@ var InboxService = class {
       coverAssetIds: items.slice(0, 3).map((item) => item.id)
     })).sort((left, right) => left.title.localeCompare(right.title));
   }
-  async getPublicPage(options = {}) {
-    if (options.forceRescan) await this.scan();
+  // Cache just the last view. Its cursor and page size do not affect filtering
+  // or ordering. Scan and trash both advance the version on a library change.
+  listing(options) {
+    const key = JSON.stringify([this.version, options.boardId, options.query, options.sort]);
+    if (this.lastListing?.key === key) return this.lastListing;
     const records = [...this.assets.values()];
     const words = (options.query ?? "").normalize("NFKC").toLocaleLowerCase().trim().split(/\s+/).filter(Boolean);
     const filteredRecords = records.filter((record2) => {
       if (options.boardId && record2.boardId !== options.boardId) return false;
+      if (!words.length) return true;
       const text = `${record2.title} ${record2.boardTitle} ${record2.pinId}`.normalize("NFKC").toLocaleLowerCase();
       return words.every((word) => text.includes(word));
     });
     filteredRecords.sort((left, right) => {
-      const order = options.sort === "title" ? left.title.localeCompare(right.title, "zh-CN", { numeric: true }) : options.sort === "oldest" ? left.updatedAt.localeCompare(right.updatedAt) : right.updatedAt.localeCompare(left.updatedAt);
+      const order = options.sort === "title" ? titleOrder.compare(left.title, right.title) : options.sort === "oldest" ? left.updatedAt.localeCompare(right.updatedAt) : right.updatedAt.localeCompare(left.updatedAt);
       return order || left.id.localeCompare(right.id);
     });
+    this.lastListing = { key, records: filteredRecords, boards: this.buildBoards(records) };
+    return this.lastListing;
+  }
+  async getPublicPage(options = {}) {
+    if (options.forceRescan) await this.scan();
+    const { records: filteredRecords, boards } = this.listing(options);
     const offset = Math.max(0, Number.parseInt(options.cursor ?? "0", 10) || 0);
     const limit = Math.max(1, Math.min(options.limit ?? 30, 30));
     const visible = filteredRecords.slice(offset, offset + limit);
@@ -610,11 +637,11 @@ var InboxService = class {
       mode: "inbox",
       version: this.version,
       total: filteredRecords.length,
-      libraryTotal: records.length,
+      libraryTotal: this.assets.size,
       cursor: offset === 0 ? null : String(offset),
       nextCursor: offset + visible.length < filteredRecords.length ? String(offset + visible.length) : null,
       assets: visible.map(({ sourcePath: _sourcePath, sourceRelativePath: _relativePath, signature: _signature, ...asset }) => asset),
-      boards: this.buildBoards(records),
+      boards: boards.map((board) => ({ ...board, coverAssetIds: [...board.coverAssetIds] })),
       watcherStatus: this.watcherStatus,
       transfer: this.publicTransferSummary(),
       refreshedAt: this.refreshedAt

@@ -12,6 +12,7 @@ const execFileAsync = promisify(execFile);
 const IMAGE_EXTENSIONS = new Set([".avif", ".gif", ".jpeg", ".jpg", ".png", ".webp"]);
 const RECONCILE_INTERVAL_MS = 10_000;
 const WATCH_DEBOUNCE_MS = 250;
+const titleOrder = new Intl.Collator("zh-CN", { numeric: true });
 
 export type WatcherStatus = "starting" | "watching" | "degraded" | "stopped";
 
@@ -133,8 +134,15 @@ export function parseInboxFilename(fileName: string) {
   };
 }
 
+function missingFile(error: unknown) {
+  return (error as NodeJS.ErrnoException | null)?.code === "ENOENT";
+}
+
 async function walkImages(root: string, directory = root): Promise<string[]> {
-  const entries = await readdir(directory, { withFileTypes: true });
+  const entries = await readdir(directory, { withFileTypes: true }).catch((error: unknown) => {
+    if (directory !== root && missingFile(error)) return [];
+    throw error;
+  });
   const paths: string[] = [];
   for (const entry of entries) {
     if (entry.name.startsWith(".")) continue;
@@ -305,7 +313,7 @@ export class InboxService {
   private readonly reconcileIntervalMs: number;
   private readonly trashFile: TrashWriter;
   private assets = new Map<string, InboxAsset>();
-  private dimensions = new Map<string, ImageDimensions | null>();
+  private lastListing?: { key: string; records: InboxAsset[]; boards: InboxBoard[] };
   private version = 0;
   private watchers: FSWatcher[] = [];
   private reconcileTimer: NodeJS.Timeout | null = null;
@@ -340,23 +348,34 @@ export class InboxService {
   async start() {
     if (this.watcherStatus !== "stopped") return;
     this.watcherStatus = "starting";
-    await mkdir(this.inboxRoot, { recursive: true });
-    await mkdir(this.stagingRoot, { recursive: true });
-    await mkdir(this.cacheRoot, { recursive: true });
-    await this.reconcile();
+    try {
+      await mkdir(this.inboxRoot, { recursive: true });
+      await mkdir(this.stagingRoot, { recursive: true });
+      await mkdir(this.cacheRoot, { recursive: true });
+      await this.reconcile();
+    } catch (error) {
+      this.watcherStatus = "stopped";
+      throw error;
+    }
+    if (this.watcherStatus !== "starting") return;
     this.startWatchers();
     this.reconcileTimer = setInterval(() => {
-      void this.reconcile().catch(() => { this.watcherStatus = "degraded"; });
+      void this.reconcile().catch(() => {});
     }, this.reconcileIntervalMs);
     this.reconcileTimer.unref();
   }
 
   private startWatchers() {
+    for (const watcher of this.watchers.splice(0)) watcher.close();
     let degraded = false;
     for (const root of new Set([this.inboxRoot, this.stagingRoot])) {
       try {
         const watcher = watch(root, { recursive: true }, () => this.scheduleReconcile());
-        watcher.on("error", () => { this.watcherStatus = "degraded"; });
+        const lost = () => {
+          if (this.watchers.includes(watcher)) this.watcherStatus = "degraded";
+        };
+        watcher.on("error", lost);
+        watcher.on("close", lost);
         this.watchers.push(watcher);
       } catch {
         degraded = true;
@@ -369,7 +388,7 @@ export class InboxService {
     if (this.debounceTimer) clearTimeout(this.debounceTimer);
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = null;
-      void this.reconcile().catch(() => { this.watcherStatus = "degraded"; });
+      void this.reconcile().catch(() => {});
     }, WATCH_DEBOUNCE_MS);
     this.debounceTimer.unref();
   }
@@ -385,7 +404,13 @@ export class InboxService {
         await this.drainStaging();
         await this.scan();
       } while (this.reconcileQueued);
-    })().finally(() => { this.reconcilePromise = null; });
+      // Use the existing periodic/manual reconciliation for recovery. A late
+      // completion after close() must never install another set of watchers.
+      if (this.watcherStatus === "degraded") this.startWatchers();
+    })().catch(error => {
+      if (this.watcherStatus === "watching") this.watcherStatus = "degraded";
+      throw error;
+    }).finally(() => { this.reconcilePromise = null; });
     return this.reconcilePromise;
   }
 
@@ -443,8 +468,7 @@ export class InboxService {
               break;
             }
           } catch (error) {
-            const code = error && typeof error === "object" && "code" in error ? String(error.code) : "";
-            if (code !== "ENOENT") throw error;
+            if (!missingFile(error)) throw error;
             break;
           }
           renamedForConflict = true;
@@ -484,20 +508,23 @@ export class InboxService {
   private async performScan() {
     await mkdir(this.inboxRoot, { recursive: true });
     const files = await walkImages(this.inboxRoot);
-    const records = await mapWithConcurrency(files, 12, async (sourcePath) => {
-      const fileStat = await stat(sourcePath);
+    const scanned = await mapWithConcurrency(files, 12, async (sourcePath): Promise<InboxAsset | null> => {
+      const fileStat = await stat(sourcePath).catch((error: unknown) => {
+        if (missingFile(error)) return null;
+        throw error;
+      });
+      if (!fileStat?.isFile()) return null;
       const sourceRelativePath = normalizeRelativePath(relative(this.inboxRoot, sourcePath));
+      const id = hash(sourceRelativePath).slice(0, 24);
+      const signature = hash(`${sourceRelativePath}:${fileStat.size}:${fileStat.mtimeMs}`).slice(0, 16);
+      const previous = this.assets.get(id);
+      if (previous?.signature === signature) return previous;
       const segments = sourceRelativePath.split("/");
       const boardSlug = segments.length > 1 ? segments[0] ?? "unsorted" : "unsorted";
       const parsed = parseInboxFilename(basename(sourcePath));
-      const signature = hash(`${sourceRelativePath}:${fileStat.size}:${fileStat.mtimeMs}`).slice(0, 16);
-      let dimensions = this.dimensions.get(signature);
-      if (dimensions === undefined) {
-        dimensions = await readImageHeader(sourcePath, fileStat.size).then(header => header.dimensions).catch(() => null);
-        this.dimensions.set(signature, dimensions);
-      }
+      const dimensions = await readImageHeader(sourcePath, fileStat.size).then(header => header.dimensions).catch(() => null);
       return {
-        id: hash(sourceRelativePath).slice(0, 24),
+        id,
         pinId: parsed.pinId,
         boardId: boardSlug,
         boardTitle: humanizeSlug(boardSlug),
@@ -510,16 +537,14 @@ export class InboxService {
         sourcePath,
         sourceRelativePath,
         signature
-      } satisfies InboxAsset;
+      };
     });
-    records.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
-    const nextAssets = new Map(records.map((record) => [record.id, record]));
-    const previousSignature = [...this.assets.values()].map((item) => item.signature).sort().join(":");
-    const nextSignature = records.map((item) => item.signature).sort().join(":");
-    if (previousSignature !== nextSignature) this.version += 1;
-    this.assets = nextAssets;
-    const liveSignatures = new Set(records.map((item) => item.signature));
-    for (const signature of this.dimensions.keys()) if (!liveSignatures.has(signature)) this.dimensions.delete(signature);
+    const records = scanned.filter((item): item is InboxAsset => item !== null);
+    if (records.length !== this.assets.size || records.some(item => this.assets.get(item.id) !== item)) {
+      records.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+      this.assets = new Map(records.map(record => [record.id, record]));
+      this.version += 1;
+    }
     this.refreshedAt = new Date().toISOString();
   }
 
@@ -548,7 +573,6 @@ export class InboxService {
     await this.trashFile(asset.sourcePath);
     if (existsSync(asset.sourcePath)) throw new Error("原图仍在素材库中，未能移到废纸篓");
     if (this.assets.delete(asset.id)) this.version += 1;
-    this.dimensions.delete(asset.signature);
     await rm(join(this.cacheRoot, `${asset.id}-${asset.signature}.jpg`), { force: true });
     return asset;
   }
@@ -592,21 +616,32 @@ export class InboxService {
     })).sort((left, right) => left.title.localeCompare(right.title));
   }
 
-  async getPublicPage(options: InboxListOptions = {}): Promise<InboxPage> {
-    if (options.forceRescan) await this.scan();
+  // Cache just the last view. Its cursor and page size do not affect filtering
+  // or ordering. Scan and trash both advance the version on a library change.
+  private listing(options: InboxListOptions) {
+    const key = JSON.stringify([this.version, options.boardId, options.query, options.sort]);
+    if (this.lastListing?.key === key) return this.lastListing;
     const records = [...this.assets.values()];
     const words = (options.query ?? "").normalize("NFKC").toLocaleLowerCase().trim().split(/\s+/).filter(Boolean);
     const filteredRecords = records.filter(record => {
       if (options.boardId && record.boardId !== options.boardId) return false;
+      if (!words.length) return true;
       const text = `${record.title} ${record.boardTitle} ${record.pinId}`.normalize("NFKC").toLocaleLowerCase();
       return words.every(word => text.includes(word));
     });
     filteredRecords.sort((left, right) => {
-      const order = options.sort === "title" ? left.title.localeCompare(right.title, "zh-CN", { numeric: true })
+      const order = options.sort === "title" ? titleOrder.compare(left.title, right.title)
         : options.sort === "oldest" ? left.updatedAt.localeCompare(right.updatedAt)
           : right.updatedAt.localeCompare(left.updatedAt);
       return order || left.id.localeCompare(right.id);
     });
+    this.lastListing = { key, records: filteredRecords, boards: this.buildBoards(records) };
+    return this.lastListing;
+  }
+
+  async getPublicPage(options: InboxListOptions = {}): Promise<InboxPage> {
+    if (options.forceRescan) await this.scan();
+    const { records: filteredRecords, boards } = this.listing(options);
     const offset = Math.max(0, Number.parseInt(options.cursor ?? "0", 10) || 0);
     const limit = Math.max(1, Math.min(options.limit ?? 30, 30));
     const visible = filteredRecords.slice(offset, offset + limit);
@@ -614,11 +649,11 @@ export class InboxService {
       mode: "inbox",
       version: this.version,
       total: filteredRecords.length,
-      libraryTotal: records.length,
+      libraryTotal: this.assets.size,
       cursor: offset === 0 ? null : String(offset),
       nextCursor: offset + visible.length < filteredRecords.length ? String(offset + visible.length) : null,
       assets: visible.map(({ sourcePath: _sourcePath, sourceRelativePath: _relativePath, signature: _signature, ...asset }) => asset),
-      boards: this.buildBoards(records),
+      boards: boards.map(board => ({ ...board, coverAssetIds: [...board.coverAssetIds] })),
       watcherStatus: this.watcherStatus,
       transfer: this.publicTransferSummary(),
       refreshedAt: this.refreshedAt

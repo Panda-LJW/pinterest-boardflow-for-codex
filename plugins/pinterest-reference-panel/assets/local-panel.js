@@ -62,6 +62,7 @@ const IS_MAC = /Mac|iPhone|iPad/i.test(globalThis.navigator?.platform || globalT
 const COPY_KEY = IS_MAC ? "⌘C" : "Ctrl+C";
 const COPY_PATH_KEY = IS_MAC ? "⇧⌘C" : "Ctrl+Shift+C";
 const PASTE_KEY = IS_MAC ? "⌘V" : "Ctrl+V";
+const REORDER_KEYS = IS_MAC ? "⌥← / ⌥→" : "Alt+← / Alt+→";
 const TRASH = IS_MAC ? { name: "废纸篓", restore: "可在访达中放回" } : { name: "回收站", restore: "可在回收站中还原" };
 // The page ships macOS wording; on Windows/Linux swap shortcut keys and Trash/Finder names.
 function localizeForPlatform() {
@@ -183,6 +184,30 @@ function clearThumbnailCache() {
   state.thumbnailEpoch += 1;
   for (const url of state.thumbnailUrls.values()) URL.revokeObjectURL(url);
   state.thumbnailUrls.clear();
+  state.thumbnailRequests.clear();
+  state.thumbnailFailures.clear();
+}
+function sameFile(a, b) {
+  return a && b && a.id === b.id && a.updatedAt === b.updatedAt && a.size === b.size;
+}
+// A recents refresh should not invalidate every decoded pin. Keep only images
+// still used by this view or its trays, and never keep a changed file's bytes.
+function reconcileThumbnails(assets, boards, versionChanged) {
+  const previous = new Map(state.assets.map(asset => [asset.id, asset]));
+  const keep = new Set();
+  for (const asset of assets) {
+    if (!versionChanged || sameFile(previous.get(asset.id), asset)) keep.add(asset.id);
+  }
+  if (!versionChanged) {
+    if (state.tab === "boards") for (const board of boards) for (const id of board.coverAssetIds) keep.add(id);
+    for (const asset of state.selection?.entries ?? []) keep.add(asset.id);
+    for (const asset of state.deletePicks) keep.add(asset.id);
+  }
+  for (const [id, url] of state.thumbnailUrls) if (!keep.has(id) || state.thumbnailFailures.has(id)) {
+    URL.revokeObjectURL(url);
+    state.thumbnailUrls.delete(id);
+  }
+  for (const id of state.thumbnailRequests.keys()) if (!keep.has(id)) state.thumbnailRequests.delete(id);
   state.thumbnailFailures.clear();
 }
 async function withThumbnailSlot(task) {
@@ -191,36 +216,52 @@ async function withThumbnailSlot(task) {
   try { return await task(); }
   finally { state.thumbnailActive -= 1; state.thumbnailWaiters.shift()?.(); }
 }
-function thumbnailUrl(assetId) {
+function thumbnailUrl(assetId, image) {
   const cached = state.thumbnailUrls.get(assetId);
   if (cached) return Promise.resolve(cached);
-  const epoch = state.thumbnailEpoch;
-  const requestKey = `${epoch}:${assetId}`;
-  if (state.thumbnailRequests.has(requestKey)) return state.thumbnailRequests.get(requestKey);
-  const pending = withThumbnailSlot(async () => {
-    if (epoch !== state.thumbnailEpoch) throw new Error("thumbnail-generation-changed");
+  const pending = state.thumbnailRequests.get(assetId);
+  if (pending) return pending.promise;
+  const request = {};
+  state.thumbnailRequests.set(assetId, request);
+  const current = () => state.thumbnailRequests.get(assetId) === request;
+  request.promise = withThumbnailSlot(async () => {
+    if (!current()) throw new Error("thumbnail-generation-changed");
+    // A fast scroll can move past several pages before a slot opens.
+    if (image && (!image.isConnected || image.inThumbnailRange === false)) return null;
     try {
       const blob = await api(`/api/thumbnails/${assetId}`, { expectBlob: true, timeoutMs: THUMBNAIL_TIMEOUT_MS });
-      if (epoch !== state.thumbnailEpoch) throw new Error("thumbnail-generation-changed");
+      if (!current()) throw new Error("thumbnail-generation-changed");
       const url = URL.createObjectURL(blob);
       state.thumbnailUrls.set(assetId, url);
       return url;
     } catch (error) {
-      if (epoch !== state.thumbnailEpoch) throw new Error("thumbnail-generation-changed");
+      if (!current()) throw new Error("thumbnail-generation-changed");
       throw error;
     }
-  }).finally(() => state.thumbnailRequests.delete(requestKey));
-  state.thumbnailRequests.set(requestKey, pending);
-  return pending;
+  }).finally(() => {
+    if (current()) state.thumbnailRequests.delete(assetId);
+  });
+  return request.promise;
 }
 const observedThumbnails = new Set();
+// Native file drags need the actual source image. Limit look-ahead instead of
+// letting Chromium fetch several screens of full-resolution images on open.
+const originalObserver = !sidepanelParent || typeof IntersectionObserver === "undefined" ? null : new IntersectionObserver(entries => {
+  for (const { target, isIntersecting } of entries) if (isIntersecting && target.isConnected && target.dataset.original) {
+    stopObserving(target);
+    target.src = target.dataset.original;
+    delete target.dataset.original;
+  }
+}, { rootMargin: "240px 0px" });
 const thumbnailObserver = typeof IntersectionObserver === "undefined" ? null : new IntersectionObserver(entries => {
-  for (const entry of entries) if (entry.isIntersecting) {
-    thumbnailObserver.unobserve(entry.target);
-    observedThumbnails.delete(entry.target);
-    void loadThumbnail(entry.target);
+  for (const { target, isIntersecting } of entries) {
+    target.inThumbnailRange = isIntersecting;
+    if (isIntersecting && target.dataset.thumbnailState === "waiting") void loadThumbnail(target);
   }
 }, { rootMargin: "900px 0px" });
+function stopObserving(image) {
+  if (observedThumbnails.delete(image)) (image.dataset.original ? originalObserver : thumbnailObserver)?.unobserve(image);
+}
 function thumbnailImage(assetId, alt = "") {
   const image = document.createElement("img");
   image.alt = alt;
@@ -230,9 +271,7 @@ function thumbnailImage(assetId, alt = "") {
   return image;
 }
 function hydrateThumbnails() {
-  for (const image of observedThumbnails) if (!image.isConnected) {
-    thumbnailObserver?.unobserve(image); observedThumbnails.delete(image);
-  }
+  for (const image of observedThumbnails) if (!image.isConnected) stopObserving(image);
   for (const image of document.querySelectorAll('img[data-thumbnail-state="pending"]')) {
     image.dataset.thumbnailState = "waiting";
     if (thumbnailObserver && !state.thumbnailUrls.has(image.dataset.assetId)) {
@@ -246,6 +285,7 @@ async function loadThumbnail(image) {
   const assetId = image.dataset.assetId;
   const frame = image.closest(".thumb-frame, .cover, .selection-thumb, .stack-thumb");
   const fail = () => {
+    stopObserving(image);
     state.thumbnailFailures.add(assetId);
     frame?.classList.add("has-error");
     frame?.querySelector(".thumb-skeleton")?.remove();
@@ -255,8 +295,15 @@ async function loadThumbnail(image) {
   if (!assetId || state.thumbnailFailures.has(assetId)) { fail(); return; }
   image.dataset.thumbnailState = "loading";
   try {
-    const url = await thumbnailUrl(assetId);
+    const url = await thumbnailUrl(assetId, image);
     if (!image.isConnected) return;
+    if (!url) {
+      image.dataset.thumbnailState = "waiting";
+      // Another consumer of the same request (e.g. the tray) may still be visible.
+      if (image.inThumbnailRange !== false) void loadThumbnail(image);
+      return;
+    }
+    stopObserving(image);
     image.addEventListener("load", () => {
       image.classList.add("is-loaded");
       image.dataset.thumbnailState = "loaded";
@@ -264,7 +311,11 @@ async function loadThumbnail(image) {
     }, { once: true });
     image.addEventListener("error", fail, { once: true });
     image.src = url;
-  } catch (error) { if (error?.message !== "thumbnail-generation-changed" && image.isConnected) fail(); }
+  } catch (error) {
+    if (!image.isConnected) return;
+    if (error?.message === "thumbnail-generation-changed") void loadThumbnail(image);
+    else fail();
+  }
 }
 function mergeSummary(summary, acceptVersion = true) {
   if (!summary) return;
@@ -273,6 +324,12 @@ function mergeSummary(summary, acceptVersion = true) {
   if (summary.transfer) state.transfer = summary.transfer;
   if (summary.refreshedAt) state.refreshedAt = summary.refreshedAt;
 }
+const compactSearch = window.matchMedia?.("(max-width: 370px)");
+function updateSearchHint() {
+  elements.searchInput.placeholder = state.tab === "boards" ? "搜索图版名称"
+    : compactSearch?.matches ? "搜索素材" : "搜索标题、图版或 Pin ID";
+}
+compactSearch?.addEventListener("change", updateSearchHint);
 function updateChrome() {
   const status = state.offline ? ["正在重连", "offline"]
     : state.watcherStatus === "watching" ? [`${state.libraryTotal} 张 · 已同步`, "watching"]
@@ -288,7 +345,7 @@ function updateChrome() {
   elements.clearSearch.hidden = !state.query;
   elements.sortSelect.disabled = state.tab === "boards";
   sortMenu.sync();
-  elements.searchInput.placeholder = state.tab === "boards" ? "搜索图版名称" : "搜索标题、图版或 Pin ID";
+  updateSearchHint();
   const banner = state.offline ? "连接暂时中断，现有素材保留。正在自动重连，也可点击刷新重试。"
     : (state.transfer?.failed ?? 0) > 0 ? `有 ${state.transfer.failed} 个文件未能收取，原文件仍保留在下载临时区。`
       : state.watcherStatus === "degraded" ? "实时监听暂不可用，周期扫描仍在运行。" : "";
@@ -410,7 +467,11 @@ function pinOriginal(asset, trigger) {
     trigger.closest(".thumb-frame")?.classList.add("has-error");
     trigger.querySelector(".thumb-skeleton")?.remove();
   });
-  image.src = asset.original.url;
+  if (originalObserver) {
+    image.dataset.original = asset.original.url;
+    originalObserver.observe(image);
+    observedThumbnails.add(image);
+  } else image.src = asset.original.url;
   return image;
 }
 function pinCard(asset) {
@@ -474,6 +535,9 @@ function boardCard(board) {
   return card;
 }
 // Reuse cards and image nodes on pagination and state changes.
+function needsCardUpdate(card, signature) {
+  return !card || card.dataset.stamp !== signature || (state.refreshing && card.querySelector(".has-error"));
+}
 function reconcileGrid(className, records, key, stamp, create) {
   let grid = elements.content.firstElementChild;
   if (!grid?.classList.contains(className)) {
@@ -486,7 +550,7 @@ function reconcileGrid(className, records, key, stamp, create) {
   for (const [index, record] of records.entries()) {
     const id = key(record), signature = stamp(record);
     let card = existing.get(id);
-    if (!card || card.dataset.stamp !== signature) {
+    if (needsCardUpdate(card, signature)) {
       card = create(record); card.dataset.key = id; card.dataset.stamp = signature;
       card.style.setProperty("--enter-delay", `${Math.min(index, 6) * 18}ms`);
     }
@@ -501,8 +565,37 @@ function masonryColumnCount() {
   const value = Number.parseInt(getComputedStyle(elements.content).getPropertyValue("--masonry-columns"), 10);
   return Number.isFinite(value) && value > 0 ? value : 2;
 }
-function shortestColumn(columns) {
-  return columns.reduce((best, column) => column.offsetHeight < best.offsetHeight ? column : best);
+// Anchor to a surviving card, not a pixel offset: new pins can have any height.
+function readingPosition(cards, keep) {
+  if (!window.scrollY || !cards.length) return null;
+  const center = window.innerHeight / 2;
+  let closest = null, distance = Infinity;
+  for (const card of cards) {
+    if (keep && !keep.has(card.dataset.key)) continue;
+    const { top, bottom } = card.getBoundingClientRect();
+    const delta = Math.abs((top + bottom) / 2 - center);
+    if (delta < distance) {
+      distance = delta;
+      closest = { id: card.dataset.key, top };
+    }
+  }
+  return closest;
+}
+
+function distributeCards(columns, cards) {
+  if (!cards.length) return;
+  if (columns.length === 1) { columns[0].append(...cards); return; }
+  // Measure a batch at its final column width in one layout pass. Reading
+  // offsetHeight after each append used to force a full layout for every pin.
+  const heights = columns.map(column => column.getBoundingClientRect().height);
+  columns[0].append(...cards);
+  const gap = parseFloat(getComputedStyle(cards[0]).marginBottom);
+  const sizes = cards.map(card => card.getBoundingClientRect().height + gap);
+  for (const [i, card] of cards.entries()) {
+    const index = heights.indexOf(Math.min(...heights));
+    if (index) columns[index].append(card);
+    heights[index] += sizes[i];
+  }
 }
 function reconcileMasonry(records, key, stamp, create) {
   const columnCount = masonryColumnCount();
@@ -510,30 +603,41 @@ function reconcileMasonry(records, key, stamp, create) {
   let grid = elements.content.firstElementChild;
   const previousKeys = grid?.classList.contains("masonry") ? grid.masonryKeys ?? [] : null;
   const appendOnly = previousKeys !== null && grid.children.length === columnCount && previousKeys.length <= keys.length && previousKeys.every((id, index) => id === keys[index]);
-  const existing = new Map(previousKeys === null ? [] : [...grid.querySelectorAll(".pin-card")].map(node => [node.dataset.key, node]));
+  const oldCards = previousKeys === null ? [] : [...grid.querySelectorAll(".pin-card")];
+  const existing = new Map(oldCards.map(node => [node.dataset.key, node]));
+  const position = !appendOnly && grid?.dataView === state.dataView ? readingPosition(oldCards, new Set(keys)) : null;
+  const focused = document.activeElement;
   const cardFor = (record, index, batchIndex) => {
     const id = keys[index], signature = stamp(record);
     let card = existing.get(id);
-    if (!card || card.dataset.stamp !== signature) {
+    if (needsCardUpdate(card, signature)) {
       const fresh = create(record); fresh.dataset.key = id; fresh.dataset.stamp = signature;
       fresh.style.setProperty("--enter-delay", `${Math.min(batchIndex, 6) * 18}ms`);
-      card?.replaceWith(fresh);
+      if (card) fresh.style.animation = "none";
+      if (appendOnly) card?.replaceWith(fresh);
       card = fresh;
-    }
+    } else if (!appendOnly) card.style.animation = "none";
     return card;
   };
   if (appendOnly) {
     const columns = [...grid.children];
     for (let index = 0; index < previousKeys.length; index += 1) cardFor(records[index], index, index);
-    for (let index = previousKeys.length; index < records.length; index += 1) shortestColumn(columns).append(cardFor(records[index], index, index - previousKeys.length));
+    distributeCards(columns, records.slice(previousKeys.length).map((record, i) => cardFor(record, previousKeys.length + i, i)));
   } else {
     grid = element("section", "masonry");
     const columns = Array.from({ length: columnCount }, () => element("div", "masonry-column"));
     grid.append(...columns);
     elements.content.replaceChildren(grid);
-    for (const [index, record] of records.entries()) shortestColumn(columns).append(cardFor(record, index, index));
+    distributeCards(columns, records.map((record, i) => cardFor(record, i, i)));
+    if (position) {
+      const anchor = grid.querySelector(`[data-key="${position.id}"]`);
+      window.scrollBy({ top: anchor.getBoundingClientRect().top - position.top, behavior: "instant" });
+      lastScrollY = window.scrollY;
+    }
+    if (grid.contains(focused)) focused.focus({ preventScroll: true });
   }
   grid.masonryKeys = keys;
+  grid.dataView = state.dataView;
 }
 // Fetch the next page while the end of the list is still about 1.5 screens away.
 // Geometry is read on every check because observer entries lag behind a fresh render.
@@ -561,7 +665,7 @@ function renderContent() {
   }
   if (state.tab === "boards") {
     const boards = visibleBoards();
-    if (boards.length) reconcileGrid("boards-grid", boards, board => board.id, board => JSON.stringify(board), boardCard);
+    if (boards.length) reconcileGrid("boards-grid", boards, board => board.id, board => JSON.stringify([board, state.version, state.thumbnailEpoch]), boardCard);
     else elements.content.replaceChildren(emptyState(state.query ? "没有匹配的图版" : "还没有图版", state.query ? "试试更短的关键词，或清除搜索。" : "从 Pinterest 下载图片后，素材文件夹会显示在这里。"));
     elements.loadMoreButton.hidden = true; elements.listEnd.hidden = true;
   } else {
@@ -614,6 +718,7 @@ async function loadPage({ reset = false } = {}) {
   const requestedTab = state.tab, requestedBoardId = state.boardId;
   const requestedQuery = state.query, requestedSort = state.sort;
   const requestedCursor = reset ? null : state.nextCursor;
+  const depth = reset && requestedTab === "pins" && state.dataView === viewKey() ? state.assets.length : 0;
   const isCurrentRequest = () => generation === state.pageGeneration && requestedTab === state.tab && requestedBoardId === state.boardId && requestedQuery === state.query && requestedSort === state.sort;
   state.pageLoading = true; state.pageError = null; updateChrome();
   try {
@@ -625,15 +730,37 @@ async function loadPage({ reset = false } = {}) {
     const result = await api(`/api/inbox?${params}`);
     if (!isCurrentRequest()) return;
     const page = result.page;
-    if (!reset && state.version !== null && page.version !== state.version) {
+    if (!reset && page.version !== state.version) {
       // Offset cursors from different library versions must never be combined.
       return await loadPage({ reset: true });
     }
-    if (state.version !== null && page.version !== state.version) clearThumbnailCache();
-    state.assets = reset ? page.assets : [...state.assets, ...page.assets];
+    // Publish a consistent view only once. If the library changes again in
+    // flight, leave the previous pages intact for the next status poll.
+    const pageEpoch = state.thumbnailEpoch;
+    let nextCursor = page.nextCursor;
+    const assets = reset ? page.assets : [...state.assets, ...page.assets];
+    // Keep the open preview and its next pin reachable even if an insertion
+    // moves them across a page boundary. A tray-only preview is independent.
+    const preview = state.previewAsset && state.assets.find(asset => asset.id === state.previewAsset.id);
+    const anchor = depth && page.total > state.total && (preview || readingPosition(elements.content.querySelectorAll(".pin-card")));
+    const maxDepth = depth + (page.total - state.total) + (preview ? 1 : 0);
+    const missingAnchor = () => anchor && assets.length < maxDepth &&
+      !assets.some((asset, i) => asset.id === anchor.id && (!preview || i < assets.length - 1));
+    while (nextCursor && (assets.length < depth || missingAnchor())) {
+      params.set("cursor", nextCursor);
+      const more = await api(`/api/inbox?${params}`);
+      if (!isCurrentRequest() || more.page.version !== page.version || pageEpoch !== state.thumbnailEpoch) return;
+      assets.push(...more.page.assets);
+      nextCursor = more.page.nextCursor;
+    }
+    if (reset) reconcileThumbnails(assets, page.boards, page.version !== state.version);
+    state.assets = assets;
     state.boards = page.boards; state.total = page.total; state.libraryTotal = page.libraryTotal;
-    state.nextCursor = page.nextCursor; state.dataView = viewKey();
+    state.nextCursor = nextCursor; state.dataView = viewKey();
+    const reconnecting = state.version === null && sidepanelParent && elements.previewDialog.open;
     mergeSummary(page); state.offline = false; state.pollDelay = 2000;
+    if (reconnecting) void reconnectPreview();
+    updatePreviewControls();
     return true;
   } catch (error) {
     if (!isCurrentRequest()) return;
@@ -648,7 +775,7 @@ async function refreshNow() {
   state.refreshing = true; updateChrome();
   try {
     const result = await api("/api/refresh", { method: "POST", body: {}, timeoutMs: REFRESH_TIMEOUT_MS });
-    mergeSummary(result, false); clearThumbnailCache();
+    mergeSummary(result, false);
     const loaded = await loadPage({ reset: true });
     if (referenceSessionId) await loadSelection();
     if (loaded) showToast("Pinterest BoardFlow 已刷新");
@@ -684,7 +811,8 @@ function updateSelectionStatus() {
   elements.copySelectionPath.disabled = unusable;
   elements.selectionHint.textContent = !referenceSessionId ? "此页可浏览素材；请让 AI 助手为当前任务打开参考篮。"
     : state.selectionError || (unavailable ? "有参考图已变化或不可用，请移除后重新选择。"
-      : entries.length ? "回到对话说“使用选中的参考图”" : "点击图片加入参考篮");
+      : !entries.length ? "点击图片加入参考篮"
+        : sidepanelParent ? "把图片拖到网页或复制后粘贴" : "回到对话说“使用选中的参考图”");
   elements.selectionHint.classList.toggle("is-error", Boolean(state.selectionError) || unavailable);
   const empty = !entries.length && !state.selectionError;
   elements.referenceTray.classList.toggle("is-empty", empty);
@@ -724,7 +852,7 @@ function renderSelection() {
     const thumb = item.querySelector(".selection-thumb"), remove = item.querySelector(".selection-remove");
     setText(item.querySelector(".selection-number"), String(index + 1));
     setAttr(thumb, "aria-label", `预览参考 ${index + 1}：${entry.title}`);
-    setAttr(thumb, "title", `参考 ${index + 1}：拖动调整顺序，点击放大（⌥← / ⌥→ 也可移动）`);
+    setAttr(thumb, "title", `参考 ${index + 1}：拖动调整顺序，点击放大（${REORDER_KEYS} 也可移动）`);
     setAttr(remove, "aria-label", `移除参考 ${index + 1}`);
     setAttr(remove, "title", `移除参考 ${index + 1}`);
     item.draggable = entries.length > 1;
@@ -1077,6 +1205,34 @@ async function trashPicks() {
     if (state.deleteMode && !state.deletePicks.length) setDeleteMode(false); else renderDeleteStack();
   }
 }
+function bindPreviewOriginal(original) {
+  const image = elements.previewImage;
+  image.onpointerdown = event => { if (!zoom.active && event.button === 0) stageOriginalDrag(original); };
+  image.ondragstart = event => {
+    if (zoom.active) event.preventDefault();
+    else writeOriginalDrag(event, original);
+  };
+}
+// The previous server's signed URLs expire even when the same image remains
+// visible. Renew both the image and its drag handlers without resetting zoom.
+async function reconnectPreview() {
+  const asset = state.previewAsset, generation = state.previewGeneration;
+  if (!asset || state.previewClosing) return;
+  try {
+    const pin = state.assets.find(item => item.id === asset.id);
+    let original = pin?.original;
+    if (pin) {
+      if (!sameFile(pin, asset)) return;
+    } else if (referenceSessionId) {
+      const { entries } = await api("/api/references");
+      if (!entries.some(entry => entry.status === "ready" && sameFile(entry, asset))) return;
+      original = await api(`/api/original-links/${asset.id}`);
+    }
+    if (!original || generation !== state.previewGeneration || !elements.previewDialog.open) return;
+    bindPreviewOriginal(original);
+    elements.previewImage.src = original.url;
+  } catch { /* The decoded image remains usable while offline. */ }
+}
 async function openPreview(asset, direction = 0) {
   const wasOpen = elements.previewDialog.open;
   if (state.previewClosing) nodeMotions.get(elements.previewDialog)?.cancel();
@@ -1107,11 +1263,7 @@ async function openPreview(asset, direction = 0) {
     if (sidepanelParent) {
       const original = asset.original ?? await api(`/api/original-links/${asset.id}`, { signal: state.previewController.signal });
       if (generation !== state.previewGeneration || !elements.previewDialog.open) return;
-      elements.previewImage.onpointerdown = event => { if (!zoom.active && event.button === 0) stageOriginalDrag(original); };
-      elements.previewImage.ondragstart = event => {
-        if (zoom.active) event.preventDefault();
-        else writeOriginalDrag(event, original);
-      };
+      bindPreviewOriginal(original);
       url = original.url;
     } else {
       const blob = await api(`/api/previews/${asset.id}`, { expectBlob: true, timeoutMs: 30_000, signal: state.previewController.signal });
@@ -1148,7 +1300,9 @@ async function navigatePreview(offset) {
   if (index < 0 || state.previewClosing) return;
   // Reaching the end of what is loaded fetches the next page instead of stopping.
   if (!state.assets[index + offset] && offset > 0 && state.nextCursor && !state.pageLoading) await loadPage();
-  const next = state.assets[index + offset];
+  // An insertion during pagination can change the index of the current preview.
+  const position = state.assets.findIndex(asset => asset.id === state.previewAsset?.id);
+  const next = position >= 0 && state.assets[position + offset];
   if (next && generation === state.previewGeneration && elements.previewDialog.open) void openPreview(next, offset);
 }
 // Double-click (or the Z key) zooms the original to its natural size around the
@@ -1456,6 +1610,7 @@ if (typeof ResizeObserver !== "undefined") new ResizeObserver(applyTrayHeight).o
 document.addEventListener("visibilitychange", () => { if (!document.hidden) schedulePoll(0); });
 window.addEventListener("beforeunload", () => {
   thumbnailObserver?.disconnect();
+  originalObserver?.disconnect();
   for (const url of state.thumbnailUrls.values()) URL.revokeObjectURL(url);
   if (state.previewUrl) URL.revokeObjectURL(state.previewUrl);
 });

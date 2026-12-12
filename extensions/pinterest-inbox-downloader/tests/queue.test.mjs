@@ -55,6 +55,7 @@ async function createHarness(fetchImpl, convertImpl = null, simulation = {}) {
     importScripts() {},
     chrome: {
       runtime,
+      storage: simulation.storage,
       sidePanel: { async setPanelBehavior() {} },
       contextMenus: { onClicked: { addListener() {} } },
       offscreen: {
@@ -90,6 +91,12 @@ async function createHarness(fetchImpl, convertImpl = null, simulation = {}) {
     filenameSuggestions,
     progress,
     cancelled,
+    pendingJobs() { return runInNewContext("jobs.size", context); },
+    submit(message) {
+      return new Promise(resolve => {
+        if (!onMessage(message, { tab: { id: 7 } }, resolve)) resolve(null);
+      });
+    },
     releaseDownload() { pendingCallbacks.shift()?.(); },
     enqueue(message) {
       let response;
@@ -108,6 +115,69 @@ function successfulOriginal(url) {
   const contentType = extension === "png" ? "image/png" : extension === "webp" ? "image/webp" : "image/jpeg";
   return Promise.resolve({ ok: true, url, headers: { get: () => contentType } });
 }
+
+function queuedDownload(id) {
+  return { type: "pinterestInboxEnqueue", jobId: id, quality: "original",
+    assets: [{ pinId: id, boardSlug: "board", title: id, imageUrl: "https://i.pinimg.com/736x/" + id + ".jpg" }] };
+}
+
+async function restartingWorker() {
+  const message = queuedDownload("old");
+  const saved = {
+    jobs: [{ jobId: "old", tabId: 7, quality: "original", pending: 1, total: 1, cancelled: false,
+      success: 0, failed: 0, skipped: 0, originalUnavailable: 0, processingFailed: 0 }],
+    items: [{ jobId: "old", asset: message.assets[0] }]
+  };
+  const writes = [];
+  let restore;
+  const session = {
+    get: () => new Promise(resolve => { restore = () => resolve({ queueState: saved }); }),
+    set: async value => { writes.push(structuredClone(value.queueState)); }
+  };
+  const h = await createHarness(successfulOriginal, null, { storage: { session }, completeBeforeCallback: true });
+  return { ...h, restore, writes };
+}
+
+test("cancelling a restored job during worker startup waits for the saved queue", async () => {
+  const h = await restartingWorker();
+  const reply = h.submit({ type: "pinterestInboxCancel", jobId: "old" });
+  h.restore();
+  const response = await reply;
+  assert.equal(response?.status?.cancelled, true);
+  await waitUntil(() => h.progress.at(-1)?.status.done);
+  assert.equal(h.downloadCalls.length, 0);
+  assert.equal(h.writes.at(-1).items.length, 0);
+  assert.equal(h.pendingJobs(), 0);
+});
+
+test("startup never overwrites pending work or duplicates a job if a message arrives during restore", async () => {
+  const h = await restartingWorker();
+  const repeated = h.submit(queuedDownload("old"));
+  const added = h.submit(queuedDownload("new"));
+  const premature = h.writes.length;
+  h.restore();
+  await Promise.all([repeated, added]);
+  await waitUntil(() => h.progress.some(p => p.status.jobId === "new" && p.status.done));
+  assert.equal(premature, 0);
+  assert.deepEqual(h.downloadCalls.map(call => call.filename),
+    ["PinterestInbox/board/old__pin-old.jpg", "PinterestInbox/board/new__pin-new.jpg"]);
+  assert.deepEqual(h.writes.at(-1), { jobs: [], items: [] });
+  assert.equal(h.pendingJobs(), 0);
+});
+
+test("a second submission cannot replace a running job or keep a finished job in memory", async () => {
+  const h = await createHarness(successfulOriginal);
+  h.enqueue(queuedDownload("live"));
+  await waitUntil(() => h.downloadCalls.length === 1);
+  const reply = h.enqueue(queuedDownload("live"));
+  assert.equal(reply.status.pending, 1);
+  h.complete(1);
+  await waitUntil(() => h.progress.some(p => p.status.done));
+  assert.equal(h.pendingJobs(), 0);
+  assert.equal(h.downloadCalls.length, 1);
+  assert.equal(h.enqueue({ ...queuedDownload("empty"), assets: [] }).status.done, true);
+  assert.equal(h.pendingJobs(), 0);
+});
 
 test("download queue resolves originals, stays sequential, and retries once", async () => {
   const harness = await createHarness(successfulOriginal);

@@ -65,10 +65,7 @@ test("local browser panel is independent from the MCP Apps bridge", async () => 
   assert.match(javascript, /thumbnailActive\s*>=\s*6/);
   assert.match(javascript, /THUMBNAIL_TIMEOUT_MS\s*=\s*20_000/);
   assert.match(javascript, /REFRESH_TIMEOUT_MS\s*=\s*120_000/);
-  assert.match(
-    javascript,
-    /catch \(error\) \{\s*if \(epoch !== state\.thumbnailEpoch\) throw new Error\("thumbnail-generation-changed"\);\s*throw error;\s*\}/
-  );
+  // Late thumbnail errors across a session renewal are exercised in local-panel-ui.test.mjs.
   assert.match(javascript, /page\.version\s*!==\s*state\.version/);
   assert.match(javascript, /clearThumbnailCache\(\)/);
   assert.match(javascript, /pageGeneration/);

@@ -21,12 +21,12 @@ function node() {
   };
 }
 
-function createHarness(fetch, localStorage, sidepanelParent = "") {
+function createHarness(fetch, localStorage, sidepanelParent = "", IntersectionObserver) {
   const nodes = new Map();
   const timers = new Map();
   let timerId = 0;
   const context = {
-    fetch, localStorage, AbortController, Headers, URL, URLSearchParams, Error, crypto,
+    fetch, localStorage, IntersectionObserver, AbortController, Headers, URL, URLSearchParams, Error, crypto,
     setTimeout(callback, delay) {
       const id = ++timerId;
       timers.set(id, { callback, delay });
@@ -41,11 +41,13 @@ function createHarness(fetch, localStorage, sidepanelParent = "") {
       },
       createElement: node
     },
-    window: { location: { origin: "http://127.0.0.1:4567" }, addEventListener() {} }
+    window: { location: { origin: "http://127.0.0.1:4567" }, parent: { postMessage() {} }, addEventListener() {} }
   };
   // Keep request, paging, refresh, and toast behavior intact; isolate layout work.
   runInNewContext(`${source}\nrenderContent = () => {}; updateChrome = () => {}; renderSelection = () => {}; updateSelectionStatus = () => {};
-    globalThis.panel = { pinOriginal, writeOriginalDrag, api, loadPage, refreshNow, mutateSelection, copyAsset, copySelection, state };`, context);
+    openPreview = asset => { state.previewAsset = asset; updatePreviewControls(); };
+    globalThis.panel = { pinOriginal, writeOriginalDrag, api, loadPage, refreshNow, pollStatus, thumbnailUrl, readingPosition, navigatePreview,
+      mutateSelection, copyAsset, copySelection, state };`, context);
   return { ...context.panel, nodes, timers, document: context.document, window: context.window };
 }
 
@@ -86,6 +88,232 @@ const emptyPage = {
   version: 1, assets: [], boards: [], total: 0, libraryTotal: 0,
   nextCursor: null, watcherStatus: "watching"
 };
+
+function libraryHarness(embedded = false) {
+  const library = {
+    version: 1, ids: Array.from({ length: 130 }, (_, i) => String(i)), reads: [],
+    fetch: async path => {
+      const { version, ids } = library;
+      const summary = { version, unchanged: false, watcherStatus: "watching" };
+      if (!path.startsWith("/api/inbox?")) return Response.json(summary);
+      const params = new URL(path, "http://localhost").searchParams;
+      const offset = Number(params.get("cursor"));
+      library.reads.push(params);
+      const assets = ids.slice(offset, offset + 30).map(id => ({ id, updatedAt: "same", size: 3 }));
+      await library.onPage?.(offset);
+      return Response.json({ page: { ...emptyPage, version, assets, total: ids.length, libraryTotal: ids.length,
+        nextCursor: offset + 30 < ids.length ? String(offset + 30) : null } });
+    }
+  };
+  return Object.assign(createHarness(library.fetch, undefined, embedded ? "chrome-extension://test" : ""), { library });
+}
+
+for (const trigger of ["pollStatus", "refreshNow", "loadPage"]) {
+  test(trigger + " keeps loaded pages together after insertion and resets on intentional searches", async () => {
+    const h = libraryHarness(true);
+    await h.loadPage({ reset: true });
+    await h.loadPage();
+    await h.loadPage();
+    h.library.version++;
+    h.library.ids.unshift("fresh");
+    await h[trigger]();
+    assert.deepEqual(Array.from(h.state.assets, a => a.id), h.library.ids.slice(0, 90));
+    assert.equal(h.state.nextCursor, "90");
+    assert.ok(h.library.reads.every(p => p.get("drag") === "1"));
+    h.state.query = "other";
+    await h.loadPage({ reset: true });
+    assert.equal(h.state.assets.length, 30);
+    assert.equal(h.library.reads.at(-1).get("q"), "other");
+  });
+}
+
+test("preview stays navigable when a new batch shifts the last visible pin into the next page", async () => {
+  for (const count of [1, 30, 42]) {
+    const h = libraryHarness(true);
+    await h.loadPage({ reset: true });
+    h.nodes.get("#previewDialog").open = true;
+    h.state.previewAsset = h.state.assets.at(-1);
+    h.library.ids.unshift(...Array.from({ length: count }, (_, i) => "new-" + i));
+    h.library.version++;
+    await h.navigatePreview(1);
+    assert.equal(h.state.previewAsset.id, "30");
+    assert.equal(h.nodes.get("#previewPosition").textContent, (31 + count) + " / " + (130 + count));
+  }
+});
+
+test("the preview and drag source reconnect to the same file even if the restarted index uses the same version", async () => {
+  const renewed = "r".repeat(32);
+  const asset = { id: "asset", updatedAt: "same", size: 1 };
+  const h = createHarness(async (path, options) => {
+    if (path.startsWith("/?ref=")) return new Response(`<meta name="pinterest-panel-token" content="${renewed}">`);
+    if (options.headers.get("X-Pinterest-Panel-Token") !== renewed) return new Response(null, { status: 401 });
+    if (path.startsWith("/api/status")) return Response.json({ unchanged: true, version: 1 });
+    return Response.json({ page: { ...emptyPage, assets: [{ ...asset, original: { url: "/originals/new" } }] } });
+  }, undefined, "chrome-extension://test");
+  h.state.version = 1;
+  h.state.previewAsset = { ...asset };
+  h.nodes.get("#previewDialog").open = true;
+  const image = h.nodes.get("#previewImage");
+  image.src = "/originals/old";
+  let staged;
+  h.window.parent.postMessage = message => { if (message.kind === "boardflow:drag") staged = message.asset; };
+  await h.pollStatus();
+  assert.equal(image.src, "/originals/new");
+  image.onpointerdown({ button: 0 });
+  assert.equal(staged.url, h.window.location.origin + image.src);
+  h.state.version = null;
+  asset.size++;
+  image.src = "/originals/previous";
+  await h.loadPage({ reset: true });
+  assert.equal(image.src, "/originals/previous", "do not silently replace the preview with a modified file");
+});
+
+test("an index change partway through a refresh cannot mix pages or collapse the previous view", async () => {
+  const h = libraryHarness();
+  await h.loadPage({ reset: true });
+  await h.loadPage();
+  const original = h.state.assets;
+  h.library.version++;
+  h.library.onPage = offset => { if (offset === 0) h.library.version++; };
+  await h.pollStatus();
+  assert.equal(h.state.assets, original);
+  assert.equal(h.state.version, 1);
+  h.library.onPage = undefined;
+  await h.pollStatus();
+  assert.equal(h.state.assets.length, 60);
+  assert.equal(h.state.version, 3);
+});
+
+test("a newer search supersedes pending restoration of deeper pages", async () => {
+  const h = libraryHarness();
+  await h.loadPage({ reset: true });
+  await h.loadPage();
+  let release;
+  h.library.onPage = offset => offset === 30 && new Promise(resolve => { release = resolve; });
+  h.library.version++;
+  const pending = h.pollStatus();
+  await setImmediate();
+  assert.equal(typeof release, "function");
+  h.state.query = "new";
+  h.library.ids = ["new"];
+  await h.loadPage({ reset: true });
+  release();
+  await pending;
+  assert.deepEqual(Array.from(h.state.assets, a => a.id), ["new"]);
+  assert.equal(h.state.pageLoading, false);
+});
+
+test("the anchor is the surviving card closest to the center, except at the very top", () => {
+  const h = libraryHarness();
+  h.window.innerHeight = 800;
+  const cards = [100, 280, 320, 480].map((top, i) => ({
+    dataset: { key: String(i) }, getBoundingClientRect: () => ({ top, bottom: top + 160 })
+  }));
+  assert.equal(h.readingPosition(cards), null);
+  h.window.scrollY = 3500;
+  assert.equal(h.readingPosition(cards).id, "2");
+  assert.equal(h.readingPosition(cards, new Set(["1", "3"])).id, "1");
+  assert.equal(h.readingPosition(cards, new Set()), null);
+});
+
+test("refresh preserves unchanged thumbnails and releases discarded images after a view change", async () => {
+  const h = libraryHarness();
+  await h.loadPage({ reset: true });
+  h.state.thumbnailUrls.set("4", "blob:retained");
+  h.state.thumbnailUrls.set("0", "blob:gone");
+  h.library.ids.shift();
+  h.library.version++;
+  await h.pollStatus();
+  await h.refreshNow();
+  assert.equal(h.state.thumbnailUrls.get("4"), "blob:retained");
+  assert.equal(h.state.thumbnailUrls.has("0"), false);
+  h.state.query = "other";
+  h.library.ids = ["other"];
+  await h.loadPage({ reset: true });
+  assert.equal(h.state.thumbnailUrls.size, 0);
+});
+
+test("queued thumbnails that scroll out of range wait until the pin returns", async t => {
+  const reads = [], release = [];
+  let observe;
+  class Observer {
+    constructor(callback) { observe = callback; }
+    unobserve() {}
+  }
+  const h = createHarness(async path => {
+    reads.push(path);
+    if (reads.length <= 6) await new Promise(resolve => release.push(resolve));
+    return new Response("thumbnail");
+  }, undefined, "", Observer);
+  t.after(() => { for (const url of h.state.thumbnailUrls.values()) URL.revokeObjectURL(url); });
+  const pending = Promise.all(Array.from({ length: 6 }, (_, i) => h.thumbnailUrl(String(i))));
+  const target = { ...node(), isConnected: true, closest: () => null, dataset: { assetId: "far", thumbnailState: "waiting" } };
+  observe([{ target, isIntersecting: true }]);
+  observe([{ target, isIntersecting: false }]);
+  for (const done of release) done();
+  await pending;
+  await setImmediate();
+  assert.equal(reads.length, 6);
+  assert.equal(target.dataset.thumbnailState, "waiting");
+  observe([{ target, isIntersecting: true }]);
+  await setImmediate();
+  assert.equal(reads.length, 7);
+  assert.equal(target.src, h.state.thumbnailUrls.get("far"));
+  assert.match(target.src, /^blob:/);
+});
+
+test("waiting thumbnails from a previous search never start unnecessary reads", async () => {
+  const reads = [], release = [];
+  const h = createHarness(async path => {
+    if (!path.includes("thumbnails")) return Response.json({ page: emptyPage });
+    reads.push(path);
+    if (reads.length <= 6) await new Promise(resolve => release.push(resolve));
+    return new Response("discarded");
+  });
+  const pending = Promise.allSettled(Array.from({ length: 12 }, (_, i) => h.thumbnailUrl(String(i))));
+  assert.equal(reads.length, 6);
+  await h.loadPage({ reset: true });
+  for (const done of release) done();
+  const result = await pending;
+  assert.equal(reads.length, 6);
+  assert.ok(result.every(item => item.reason?.message === "thumbnail-generation-changed"));
+  assert.equal(h.state.thumbnailRequests.size, 0);
+});
+
+test("late thumbnail errors after session renewal cannot fail or evict the new request for the same image", async () => {
+  const renewed = "t".repeat(32);
+  const finish = [];
+  const h = createHarness(async (path, options) => {
+    if (path.startsWith("/?ref=")) return new Response('<meta name="pinterest-panel-token" content="' + renewed + '">');
+    if (path === "/api/status") return options.headers.get("X-Pinterest-Panel-Token") === renewed
+      ? Response.json({ version: 1 }) : new Response(null, { status: 401 });
+    return new Promise(resolve => finish.push(message => resolve(Response.json({ error: message }, { status: 503 }))));
+  });
+  const old = h.thumbnailUrl("asset");
+  await h.api("/api/status");
+  const replacement = h.thumbnailUrl("asset");
+  finish[0]("stale failure");
+  await assert.rejects(old, /thumbnail-generation-changed/);
+  assert.equal(h.thumbnailUrl("asset"), replacement);
+  finish[1]("current failure");
+  await assert.rejects(replacement, /current failure/);
+  assert.equal(h.state.thumbnailRequests.size, 0);
+});
+
+test("an outdated thumbnail cannot populate the cache after replacement", async () => {
+  let finish;
+  let size = 1;
+  const h = createHarness(async path => path.includes("thumbnails")
+    ? new Promise(resolve => { finish = () => resolve(new Response("stale")); })
+    : Response.json({ page: { ...emptyPage, version: size, assets: [{ id: "x", size }] } }));
+  await h.loadPage({ reset: true });
+  const pending = h.thumbnailUrl("x");
+  size++;
+  await h.loadPage({ reset: true });
+  finish();
+  await assert.rejects(pending, /thumbnail-generation-changed/);
+  assert.equal(h.state.thumbnailUrls.size, 0);
+});
 
 test("failed repeat copy clears the previous success marker", async () => {
   let fail = false;

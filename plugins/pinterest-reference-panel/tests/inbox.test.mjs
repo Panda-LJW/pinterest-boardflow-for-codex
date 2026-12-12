@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { access, mkdtemp, mkdir, readFile, readdir, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -104,6 +106,98 @@ test("scan version changes only when indexed files change", async (context) => {
   await writeFile(join(inboxRoot, "99__new-pin.jpg"), "new-image");
   await service.scan();
   assert.equal((await service.getPage()).page.version, initial + 1);
+});
+
+test("startup can be retried after a library directory becomes available", async t => {
+  const root = await mkdtemp(join(tmpdir(), "boardflow-start-"));
+  const inboxRoot = join(root, "library");
+  const service = new InboxService({ inboxRoot, cacheRoot: join(root, "cache") });
+  t.after(async () => { await service.close(); await rm(root, { recursive: true, force: true }); });
+  await writeFile(inboxRoot, "not a folder");
+  await assert.rejects(service.start());
+  assert.equal(service.getSummary().watcherStatus, "stopped");
+  await unlink(inboxRoot);
+  await service.start();
+  assert.equal(service.getSummary().watcherStatus, "watching");
+});
+
+test("a transient scan or watch failure recovers without adding watchers or reopening a stopped service", async t => {
+  const root = await mkdtemp(join(tmpdir(), "boardflow-watch-"));
+  const service = new InboxService({ inboxRoot: join(root, "library"), stagingRoot: join(root, "staging"),
+    cacheRoot: join(root, "cache"), reconcileIntervalMs: 60_000 });
+  t.after(async () => { await service.close(); await rm(root, { recursive: true, force: true }); });
+  await service.start();
+  const failure = t.mock.method(service, "scan", async () => { throw new Error("temporary read failure"); });
+  await assert.rejects(service.reconcile(), /temporary read failure/);
+  assert.equal(service.getSummary().watcherStatus, "degraded");
+  failure.mock.restore();
+  await service.reconcile();
+  assert.equal(service.getSummary().watcherStatus, "watching");
+  const failed = service.watchers[0];
+  failed.emit("error", new Error("lost watch"));
+  assert.equal(service.getSummary().watcherStatus, "degraded");
+  await service.reconcile();
+  assert.equal(service.watchers.length, 2);
+  assert.ok(!service.watchers.includes(failed));
+  assert.equal(service.getSummary().watcherStatus, "watching");
+  await service.close();
+  await service.reconcile();
+  assert.equal(service.getSummary().watcherStatus, "stopped");
+  assert.equal(service.watchers.length, 0);
+});
+
+test("the scan ignores images and boards that disappear mid-walk, but reports other I/O errors", async t => {
+  const root = await mkdtemp(join(tmpdir(), "boardflow-scan-"));
+  const inbox = new InboxService({ inboxRoot: root, cacheRoot: join(root, ".cache") });
+  const gone = join(root, "gone.png"), folder = join(root, "board");
+  await mkdir(folder);
+  await writeFile(gone, "vanishing");
+  await writeFile(join(root, "keep.png"), "steady");
+  const stat = fs.stat, readdir = fs.readdir;
+  let code = "ENOENT";
+  const fail = () => Promise.reject(Object.assign(new Error(code), { code }));
+  t.mock.method(fs, "stat", (path, ...args) => path === gone ? fail() : stat(path, ...args));
+  t.mock.method(fs, "readdir", (path, ...args) => path === folder ? fail() : readdir(path, ...args));
+  syncBuiltinESMExports();
+  t.after(async () => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    await rm(root, { recursive: true, force: true });
+  });
+  await inbox.scan();
+  assert.equal(inbox.getSummary().total, 1);
+  code = "EIO";
+  await assert.rejects(inbox.scan(), { code: "EIO" });
+  assert.equal(inbox.getSummary().total, 1);
+});
+
+test("repeated pages reuse the same search, expose independent copies, and invalidate on edits and trash", async t => {
+  const root = await mkdtemp(join(tmpdir(), "boardflow-pages-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const inbox = new InboxService({ inboxRoot: root, cacheRoot: join(root, ".cache"), trashFile: path => unlink(path) });
+  for (const n of [1, 10, 2]) await writeFile(join(root, "构图-" + n + ".png"), "test");
+  await inbox.scan();
+  const boards = t.mock.method(inbox, "buildBoards");
+  const query = { sort: "title", query: "构图", limit: 1 };
+  const first = await inbox.getPublicPage(query);
+  const firstId = first.assets[0].id;
+  first.boards[0].coverAssetIds.length = 0;
+  first.assets[0].title = "changed";
+  await inbox.scan();
+  const next = await inbox.getPublicPage({ ...query, cursor: first.nextCursor });
+  assert.equal(next.assets[0].title, "构图 2");
+  assert.equal(next.boards[0].coverAssetIds.length, 3);
+  assert.equal((await inbox.getPublicPage(query)).assets[0].title, "构图 1");
+  assert.equal(boards.mock.callCount(), 1);
+  await writeFile(join(root, "构图-1.png"), "new-content");
+  await inbox.scan();
+  assert.equal((await inbox.getPublicPage(query)).assets[0].size, 11);
+  await inbox.trashAsset(firstId);
+  const after = await inbox.getPublicPage(query);
+  assert.equal(after.total, 2);
+  assert.equal(after.boards[0].pinCount, 2);
+  assert.ok(!after.boards[0].coverAssetIds.includes(firstId));
+  assert.equal((await inbox.getPublicPage({ query: "other" })).total, 0);
 });
 
 test("forceRescan refreshes the long-term index without draining Downloads", async (context) => {
