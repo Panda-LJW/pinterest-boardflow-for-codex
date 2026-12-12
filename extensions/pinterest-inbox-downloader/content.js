@@ -916,13 +916,24 @@
     await cancelCurrentQueue();
   });
 
-  function renderProgress(value) {
-    const entry = currentJobs.get(value.jobId);
-    if (!entry || !currentJobId) return;
-    // Enqueue/cancel replies can arrive after a newer progress event.
-    if (value.pending <= entry.status.pending && !(entry.status.cancelled && !value.cancelled)) {
-      entry.status = value;
+  function renderProgress(value, item) {
+    const entry = currentJobs.get(value?.jobId);
+    // A late report must not restore a finished job's in-flight badge.
+    const current = entry && value.pending <= entry.status.pending && !(entry.status.cancelled && !value.cancelled);
+    if (item?.pinId) {
+      const previous = pinStates.get(item.pinId);
+      if (current && entry.status.pending) {
+        if (item.state === "saved" || item.state === "failed" || item.state === "downloading") setPinState(item.pinId, item.state);
+        else if (previous !== "saved") setPinState(item.pinId, null);
+      } else if (item.state === "saved") {
+        // A job can finish after a page reload or a new download of the same pin.
+        if (previous === "queued" || previous === "downloading") savedPins.add(item.pinId);
+        else setPinState(item.pinId, "saved");
+      }
     }
+    if (!entry || !currentJobId) return;
+    if (current) entry.status = value;
+    // Even a stale enqueue reply can release the last pending acknowledgement.
     renderQueueProgress();
   }
 
@@ -977,13 +988,7 @@
       return;
     }
     if (message?.type !== "pinterestInboxDownloadProgress") return;
-    const item = message.item;
-    if (item?.pinId) {
-      if (item.state === "saved" || item.state === "failed" || item.state === "downloading") setPinState(item.pinId, item.state);
-      else if (pinStates.get(item.pinId) !== "saved") setPinState(item.pinId, null);
-    }
-    if (!currentJobs.has(message.status?.jobId)) return;
-    renderProgress(message.status);
+    renderProgress(message.status, message.item);
   });
 
   function applySavedPins(record, previous) {

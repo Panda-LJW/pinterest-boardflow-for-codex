@@ -212,6 +212,9 @@ test('cancelled pins drop their in-flight badge when the group finishes',async()
  await quick(h,'8');assert.equal(h.pinStates.get('8'),'queued');
  finishJob(h,h.requests[0].jobId,{success:0,skipped:1,cancelled:true});
  assert.equal(h.pinStates.has('8'),false);
+ h.receive({type:'pinterestInboxDownloadProgress',status:status(h.requests[0].jobId),item:{pinId:'8',state:'downloading'}});
+ assert.equal(h.pinStates.has('8'),false);
+ assert.equal(h.nodes.get('progressPhase').textContent,'已取消');
 });
 
 test('toolbar toggle hides the panel and stops intercepting pin clicks',()=>{
@@ -349,18 +352,38 @@ test('a finished group releases the asset arrays and ignores a delayed progress 
   await quick(h,'1');const id=h.getJob();
   finishJob(h,id);
   assert.equal(h.currentJobs.size,0);
-  h.receive({type:'pinterestInboxDownloadProgress',status:status(id)});
+  h.receive({type:'pinterestInboxDownloadProgress',status:status(id),item:{pinId:'1',state:'downloading'}});
   assert.equal(h.getJob(),null);
+  assert.equal(h.pinStates.has('1'),false);
   assert.equal(h.nodes.get('successCount').textContent,'1');
 });
 
-test('only confirmed history evictions remove the saved badge from this session',()=>{
-  const h=harness(()=>{});
-  const item=(pinId,state)=>h.receive({type:'pinterestInboxDownloadProgress',status:status('job'),item:{pinId,state}});
+test('a delayed item cannot overwrite a completed pin while a sibling job still runs',async()=>{
+  const h=harness((msg,cb)=>cb({ok:true,status:status(msg.jobId)}));
+  await quick(h,'1');await quick(h,'2');
+  const id=h.requests[0].jobId;
+  h.receive({type:'pinterestInboxDownloadProgress',status:status(id,{pending:0,success:1,done:true}),item:{pinId:'1',state:'saved'}});
+  h.receive({type:'pinterestInboxDownloadProgress',status:status(id),item:{pinId:'1',state:'downloading'}});
+  assert.equal(h.pinStates.get('1'),'saved');
+  assert.equal(h.nodes.get('progressCount').textContent,'1 / 2');
+});
+
+test('a background save after reload updates history without masking a new download of the same pin',async()=>{
+  const h=harness((msg,cb)=>cb({ok:true,status:status(msg.jobId)}));
+  const saved=pinId=>h.receive({type:'pinterestInboxDownloadProgress',status:status('old',{pending:0,success:1,done:true}),item:{pinId,state:'saved'}});
+  saved('1');
+  assert.equal(h.pinStates.get('1'),'saved');assert.ok(h.savedPins.has('1'));
+  await quick(h,'2');saved('2');
+  assert.ok(h.savedPins.has('2'));assert.equal(h.pinStates.get('2'),'queued');
+});
+
+test('only confirmed history evictions remove the saved badge from this session',async()=>{
+  const h=harness((msg,cb)=>cb({ok:true,status:status(msg.jobId)}));
+  const item=(pinId,state)=>h.receive({type:'pinterestInboxDownloadProgress',status:status(h.getJob()??'job'),item:{pinId,state}});
   item('1','saved');item('2','saved');item('3','saved');
   h.history({'1':1,'2':2},{});
   assert.equal(h.pinStates.get('3'),'saved','a delayed storage event must not erase a new success');
-  item('2','downloading');
+  await quick(h,'2');item('2','downloading');
   h.history({'3':3},{'1':1,'2':2});
   assert.equal(h.pinStates.get('2'),'downloading');
   assert.equal(h.pinStates.get('3'),'saved');
