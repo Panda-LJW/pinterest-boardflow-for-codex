@@ -5,9 +5,10 @@ import { test } from 'node:test';
 const shared=await readFile(new URL('../shared.js',import.meta.url),'utf8');
 const source=await readFile(new URL('../content.js',import.meta.url),'utf8');
 
-function harness(send) {
-  const nodes=new Map(), listeners=new Map(), requests=[];
-  let storageCallback, receive, mutationCallback, observedTarget, mountWrites=0;
+function harness(send, timer=setTimeout) {
+  const nodes=new Map(), listeners=new Map(), requests=[], frames=[];
+  let storageCallback, storageChange, receive, mutationCallback, observedTarget, mountWrites=0;
+  const motion={matches:false,addEventListener(type,fn){listeners.set('motion:'+type,fn);}};
   function node(id='') {
     const attributes=new Map(),classes=new Set();
     return {id,dataset:{},style:{},hidden:false,disabled:false,textContent:'',parentNode:null,children:[],
@@ -22,17 +23,21 @@ function harness(send) {
   const get=id=>{if(!nodes.has(id))nodes.set(id,node(id));return nodes.get(id);};
   const quality=['original','high','light'].map(value=>{const n=node();n.dataset.quality=value;return n;});
   const shadow={getElementById:get,querySelector:()=>get('panel'),querySelectorAll:()=>quality};
-  const context={URL,console,requestAnimationFrame:()=>1,MutationObserver:class{constructor(callback){mutationCallback=callback;}observe(target){observedTarget=target;}disconnect(){}},
-    setTimeout,clearTimeout,
+  const context={URL,console,CSS:{escape:String},requestAnimationFrame:fn=>frames.push(fn),MutationObserver:class{constructor(callback){mutationCallback=callback;}observe(target){observedTarget=target;}disconnect(){}},
+    setTimeout:timer,clearTimeout,
     location:{href:'https://www.pinterest.com/test/board/',pathname:'/test/board/'},
-    window:{scrollY:0,innerHeight:800,scrollTo(){}},
+    getComputedStyle:()=>({borderTopLeftRadius:'12px',padding:'12px',opacity:'1',marginTop:'0px',rowGap:'0px'}),
+    window:{scrollY:0,innerWidth:1200,innerHeight:800,scrollTo(){},matchMedia:()=>motion},
     document:{getElementById:()=>null,createElement:()=>node(),documentElement:node(),head:node(),body:node(),querySelectorAll:()=>[],addEventListener(){}},
     chrome:{runtime:{id:'test-extension',lastError:null,getURL(path){return 'chrome-extension://test-extension/'+path;},onMessage:{addListener(listener){receive=listener;}},sendMessage(message,callback){requests.push(message);send(message,callback);}},storage:{local:{get(_keys,callback){storageCallback=callback;},set(){}}}}
   };
+  context.chrome.storage.onChanged={addListener(fn){storageChange=fn;}};
   runInNewContext(shared,context);
-  runInNewContext(source.replace(/\}\)\(\);\s*$/,`globalThis.collector={selected,enqueueAssets,setQuality,root,pageStyle,pinStates,savedPins,getJob:()=>currentJobId};})();`),context);
+  runInNewContext(source.replace(/\}\)\(\);\s*$/,`globalThis.collector={selected,enqueueAssets,setQuality,root,pageStyle,pinStates,savedPins,currentJobs,collectWholeBoard,getJob:()=>currentJobId};})();`),context);
   return {...context.collector,chrome:context.chrome,nodes,requests,document:context.document,observedTarget,
-    mutate:()=>mutationCallback([]),newNode:node,mountWrites:()=>mountWrites,
+    mutate:(...records)=>mutationCallback(records),newNode:node,mountWrites:()=>mountWrites,
+    frame:()=>frames.splice(0).forEach(fn=>fn()),history:(value,oldValue)=>storageChange({savedPins:{newValue:value,oldValue}},'local'),
+    motion,window:context.window,location:context.location,fire:(id,type,event)=>listeners.get(id+':'+type)?.(event),
     click:id=>listeners.get(`${id}:click`)(),receive:message=>receive(message),loadPreferences:values=>storageCallback(values)};
 }
 const asset={pinId:'1',boardSlug:'board',title:'test',imageUrl:'https://i.pinimg.com/736x/test.jpg'};
@@ -232,4 +237,172 @@ test('an orphaned script after extension reload unmounts and stops intercepting 
  delete h.chrome.runtime.id;h.mutate();
  assert.equal(h.root.parentNode,null);assert.equal(h.pageStyle.parentNode,null);
  assert.equal(h.document.documentElement.getAttribute('data-pinterest-inbox-enabled'),null);
+});
+
+function pin(h, id) {
+  const link=h.newNode();
+  const image={src:asset.imageUrl, getAttribute:()=>null};
+  Object.assign(link,{localName:'a',nodeType:1,isConnected:true,hasImage:true,
+    closest:selector=>selector==='a'?link:null,
+    querySelector:selector=>selector==='img'&&link.hasImage?image:selector==='h2'?{textContent:'Title '+id}:null
+  });
+  link.setAttribute('href','/pin/'+id+'/');
+  Object.defineProperty(link,'href',{get:()=>link.getAttribute('href')??''});
+  return link;
+}
+
+test('unrelated DOM changes do not rescan the page and recycled links get the right badge',()=>{
+  const h=harness(()=>{});
+  const a=pin(h,'1'), b=pin(h,'2');
+  let queries=0;
+  h.document.querySelectorAll=()=>{queries++;return [a,b];};
+  h.loadPreferences({savedPins:{'1':1}});
+  h.frame();
+  assert.equal(a.getAttribute('data-pinterest-inbox-state'),'history');
+  queries=0;
+  h.mutate({type:'childList',target:h.document.body,addedNodes:[{nodeType:3}]});
+  h.frame();
+  assert.equal(queries,0);
+  a.setAttribute('href','/pin/2/');
+  h.mutate({type:'attributes',target:a,attributeName:'href'});
+  h.frame();
+  assert.equal(a.getAttribute('data-pinterest-inbox-state'),null);
+  h.selected.set('1',asset);
+  b.setAttribute('href','/pin/1/');
+  h.mutate({type:'attributes',target:b,attributeName:'href'});
+  h.frame();
+  assert.equal(b.getAttribute('data-pinterest-inbox-selected'),'true');
+  assert.equal(b.getAttribute('data-pinterest-inbox-state'),'history');
+  b.hasImage=false;
+  h.mutate({type:'childList',target:b,addedNodes:[]});h.frame();
+  assert.equal(b.getAttribute('data-pinterest-inbox-state'),null);
+  b.hasImage=true;
+  h.mutate({type:'childList',target:b,addedNodes:[{nodeType:1,localName:'img'}]});h.frame();
+  assert.equal(b.getAttribute('data-pinterest-inbox-state'),'history');
+  assert.equal(queries,0);
+  h.history({});h.frame();
+  assert.equal(b.getAttribute('data-pinterest-inbox-state'),null);
+});
+
+test('whole-board scan picks up late images and new cards without rescanning unchanged pins',async()=>{
+  let round=0, reads=0, queries=0;
+  const h=harness((msg,cb)=>cb({ok:true,status:status(msg.jobId,{total:3,pending:3})}),resolve=>{
+    round++;
+    if(round===1)late.hasImage=true;
+    if(round===2){
+      links.push(extra);
+      h.mutate({type:'childList',target:h.document.body,addedNodes:[extra]});
+    }
+    resolve();
+  });
+  const ready=pin(h,'1'),late=pin(h,'2'),extra=pin(h,'3'),links=[ready,late];
+  Object.defineProperty(ready,'innerText',{get:()=>{reads++;return 'visible';}});
+  late.hasImage=false;
+  h.document.documentElement.scrollHeight=750;
+  h.document.querySelectorAll=()=>{queries++;return links;};
+  await h.collectWholeBoard();
+  assert.deepEqual(Array.from(h.requests[0].assets,a=>a.pinId),['1','2','3']);
+  assert.equal(h.requests[0].skipped,0);
+  assert.equal(h.requests[0].assets[0].title,'Title 1');
+  assert.equal(queries,1);
+  assert.equal(reads,0);
+  assert.equal(round,7);
+});
+
+test('detached cards do not bring back cleared selection and history badges when reinserted',()=>{
+  const h=harness(()=>{});
+  const a=pin(h,'1');
+  h.selected.set('1',asset);
+  h.document.querySelectorAll=()=>[a];
+  h.loadPreferences({savedPins:{'1':1}});h.frame();
+  assert.equal(a.getAttribute('data-pinterest-inbox-selected'),'true');
+  assert.equal(a.getAttribute('data-pinterest-inbox-state'),'history');
+  h.document.querySelectorAll=()=>[];
+  h.click('clearSelected');
+  h.history({});h.frame();
+  h.mutate({type:'childList',target:h.document.body,addedNodes:[a]});
+  assert.equal(a.getAttribute('data-pinterest-inbox-selected'),null);
+  assert.equal(a.getAttribute('data-pinterest-inbox-state'),null);
+});
+
+test('an interrupted scan sends nothing and only restores scroll on the original board',async()=>{
+  for(const cause of ['reload','navigation','cancel']){
+    const h=harness(()=>assert.fail('scan submitted'),resolve=>{
+      if(cause==='reload'){delete h.chrome.runtime.id;h.mutate();}
+      if(cause==='navigation')h.location.pathname='/other/board/';
+      if(cause==='cancel')h.click('cancel');
+      resolve();
+    });
+    const scrolls=[];
+    h.window.scrollY=50;
+    h.window.scrollTo=({top})=>scrolls.push(top);
+    h.document.documentElement.scrollHeight=800;
+    h.document.querySelectorAll=()=>[pin(h,'1')];
+    await h.collectWholeBoard();
+    assert.equal(h.requests.length,0);
+    assert.deepEqual(scrolls,cause==='navigation'?[730]:[730,50]);
+  }
+});
+
+test('a finished group releases the asset arrays and ignores a delayed progress event',async()=>{
+  const h=harness((msg,cb)=>cb({ok:true,status:status(msg.jobId)}));
+  await quick(h,'1');const id=h.getJob();
+  finishJob(h,id);
+  assert.equal(h.currentJobs.size,0);
+  h.receive({type:'pinterestInboxDownloadProgress',status:status(id)});
+  assert.equal(h.getJob(),null);
+  assert.equal(h.nodes.get('successCount').textContent,'1');
+});
+
+test('only confirmed history evictions remove the saved badge from this session',()=>{
+  const h=harness(()=>{});
+  const item=(pinId,state)=>h.receive({type:'pinterestInboxDownloadProgress',status:status('job'),item:{pinId,state}});
+  item('1','saved');item('2','saved');item('3','saved');
+  h.history({'1':1,'2':2},{});
+  assert.equal(h.pinStates.get('3'),'saved','a delayed storage event must not erase a new success');
+  item('2','downloading');
+  h.history({'3':3},{'1':1,'2':2});
+  assert.equal(h.pinStates.get('2'),'downloading');
+  assert.equal(h.pinStates.get('3'),'saved');
+  assert.equal(h.pinStates.has('1'),false);
+});
+
+test('a second click reverses a live panel collapse and reduced motion settles immediately',()=>{
+  const h=harness(()=>{});
+  const active=new Set();
+  for(const node of h.nodes.values()){
+    node.getClientRects=()=>[{}];
+    node.getBoundingClientRect=()=>({width:250,height:180});
+    node.animate=()=>{
+      let done;
+      const finished=new Promise(resolve=>{done=resolve;});
+      const cancel=()=>{active.delete(cancel);done();};
+      active.add(cancel);
+      return {finished,cancel,finish:cancel};
+    };
+  }
+  h.click('collapse');assert.ok(active.size>0);
+  h.click('collapse');
+  assert.equal(h.nodes.get('collapse').getAttribute('aria-expanded'),'true');
+  h.motion.matches=true;h.fire('motion','change',{matches:true});
+  assert.equal(active.size,0);
+  assert.equal(h.nodes.get('body').hidden,false);
+  h.click('collapse');
+  assert.equal(active.size,0);
+  assert.equal(h.nodes.get('body').hidden,true);
+});
+
+test('dragging moves the panel without measuring layout for every pointer event',()=>{
+  const h=harness(()=>{});
+  let reads=0;
+  h.root.getBoundingClientRect=()=>({right:1186,top:78,width:272,height:200});
+  Object.defineProperty(h.nodes.get('panel'),'offsetWidth',{get:()=>{reads++;return 272;}});
+  h.fire('head','pointerdown',{button:0,clientX:1000,clientY:100,pointerId:1});
+  for(let i=1;i<=120;i++)h.fire('head','pointermove',{clientX:1000-i,clientY:100+i/2,pointerId:1});
+  h.frame();
+  h.fire('head','pointerup',{type:'pointerup',pointerId:1});
+  assert.ok(reads<=2);
+  assert.equal(h.root.style.right,'134px');
+  assert.equal(h.root.style.top,'138px');
+  assert.ok(!h.root.style.transform);
 });

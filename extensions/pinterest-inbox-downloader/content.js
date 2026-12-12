@@ -40,8 +40,9 @@
       .head-actions{gap:4px;flex:none}button{font:inherit;font-weight:600;color:inherit;border:1px solid transparent;cursor:pointer;border-radius:9px;background:var(--soft);padding:8px;transition:background-color 150ms,transform 120ms,box-shadow 150ms}
       button:hover:not(:disabled){background:var(--line)}button:active:not(:disabled){transform:scale(.96)}button:disabled{opacity:.42;cursor:default}button:focus-visible{outline:2px solid var(--red);outline-offset:3px}
       .power,.collapse{padding:4px 8px;height:26px;background:var(--surface);border-color:var(--line);font-size:10px}.power[aria-pressed="false"]{background:var(--ink);color:var(--surface);border-color:var(--ink)}.collapse{width:26px;padding:5px}.collapse svg{display:block;width:14px;fill:none;stroke:currentColor;stroke-width:1.8;transition:transform 180ms}
-      .collapsed{width:auto;padding:6px 7px 6px 7px;border-radius:999px}.collapsed .power{display:none}.collapsed .collapse svg{transform:rotate(180deg)}.collapsed .head{cursor:pointer}
+      .collapsed{width:auto;padding:6px 7px 6px 7px;border-radius:999px}.collapsed .power{display:none}.collapse[aria-expanded="false"] svg{transform:rotate(180deg)}.collapsed .head{cursor:pointer}
       .morphing{overflow:hidden!important;display:flex;flex-direction:column;align-items:flex-end;will-change:width,height}.morphing>.head{align-self:stretch;flex:none}.morphing>.body{flex:none}
+      .morphing .head-actions{position:relative}.morphing .power{position:absolute;right:calc(100% + 4px);white-space:nowrap;pointer-events:none}
       .body{padding-top:12px}.modes,.qualities{display:grid;gap:4px}.modes{grid-template-columns:1fr 1fr;padding:3px;border-radius:11px;background:var(--soft)}.modes button{padding:6px 5px;background:none;color:var(--muted);font-size:11px}.modes button.active{background:var(--surface);color:var(--ink);box-shadow:0 1px 4px #0000000b}
       .status:empty{display:none}.hint:empty{height:0;margin:0 0 10px}.hint{margin:7px 2px 10px;font-size:10.5px;color:var(--muted);line-height:1.6}
       .setting-row{width:100%;padding:8px 10px;background:var(--surface);border-color:var(--line);font-size:11px;font-weight:500;text-align:left}.setting-row .value{margin-left:auto;font-weight:650}.setting-row svg{width:12px;flex:none;fill:none;stroke:currentColor;stroke-width:1.8;transition:transform 180ms}.setting-row[aria-expanded="true"] svg{transform:rotate(180deg)}
@@ -52,7 +53,6 @@
       .progress-area{margin-top:10px;padding:10px 11px;border:1px solid var(--line);border-radius:12px;background:var(--surface)}.progress-label{font-size:10px;color:var(--muted)}.progress-label strong{color:var(--ink);font-weight:650}progress{display:block;width:100%;height:5px;margin:8px 0 10px;accent-color:var(--red);border:0;border-radius:6px;overflow:hidden}progress::-webkit-progress-bar{background:var(--soft)}progress::-webkit-progress-value{background:var(--red);transition:width 180ms}
       .stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;font-size:9px;color:var(--muted)}.stats strong{display:block;color:var(--ink);font-size:16px;font-weight:650;font-variant-numeric:tabular-nums}.stats .failed strong{color:var(--red)}
       .status{margin:10px 2px 0;color:var(--muted);font-size:10.5px;line-height:1.6;overflow-wrap:anywhere}.status[data-kind="error"]{color:var(--red)}.cancel{width:100%;margin-top:8px;background:var(--tint);color:var(--red);font-size:11px}.paused .body{padding-top:4px}
-      @keyframes enter{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
       @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}button:active:not(:disabled){transform:none}}
       @media(prefers-color-scheme:dark){:host{--paper:#232421;--surface:#2b2d29;--ink:#eeeeea;--muted:#a2a69b;--line:#3f423a;--soft:#32352e;--red:#ff647e;--tint:#422930;color-scheme:dark}.stack .primary{color:#251b1d}}
     </style>
@@ -175,19 +175,18 @@
     return candidates.find(shared.isPinterestImageUrl) ?? null;
   }
 
-  function assetFromAnchor(anchor) {
-    const pinId = shared.parsePinId(anchor.href);
+  function assetFromAnchor(anchor, pinId = selectedKey(anchor), boardSlug = shared.boardSlugFromUrl(location.href)) {
     if (!pinId) return { asset: null, reason: "无 Pin ID" };
     const card = anchor.closest('[data-test-id="pin"]') ?? anchor.parentElement ?? anchor;
     if (card.querySelector("video")) return { asset: null, reason: "视频 Pin" };
     const image = anchor.querySelector("img") ?? card.querySelector("img");
     const imageUrl = image ? bestImageUrl(image) : null;
-    if (!imageUrl) return { asset: null, reason: "无静态图片" };
+    if (!imageUrl) return { asset: null, reason: "无静态图片", retry: true };
     const title = titleFromCard(card, image, pinId);
     return {
       asset: {
         pinId,
-        boardSlug: shared.boardSlugFromUrl(location.href),
+        boardSlug,
         title,
         imageUrl
       },
@@ -203,8 +202,9 @@
     const structuredTitle = card.querySelector('[data-test-id="pinrep-footer-organic-title"]')?.textContent
       || card.querySelector('[data-test-id="pinrep-footer"] h2')?.textContent
       || card.querySelector("h2")?.textContent;
-    const firstVisibleLine = card.innerText?.split("\n").map((line) => line.trim()).find(Boolean);
-    return shared.cleanPinTitle(structuredTitle || firstVisibleLine || image.getAttribute("alt"), `pin-${pinId}`);
+    // Reading innerText can force layout. A structured title already takes precedence.
+    const title = structuredTitle || card.innerText?.split("\n").map((line) => line.trim()).find(Boolean);
+    return shared.cleanPinTitle(title || image.getAttribute("alt"), `pin-${pinId}`);
   }
 
   // Pin closeup page (/pin/<id>/): the main image is not wrapped in a pin link.
@@ -257,37 +257,57 @@
     return savedPins.has(pinId) ? "history" : null;
   }
 
-  function refreshSelectionMarks() {
-    for (const anchor of document.querySelectorAll('a[href*="/pin/"],a[data-pinterest-inbox-selected],a[data-pinterest-inbox-state]')) {
-      const pinId = selectedKey(anchor);
-      if (selected.has(pinId)) anchor.setAttribute("data-pinterest-inbox-selected", "true");
+  const badgeLinks = "a[data-pinterest-inbox-selected],a[data-pinterest-inbox-state]";
+  const markedLinks = 'a[href*="/pin/"],' + badgeLinks;
+  let wroteMarks = false;
+  function updateMark(anchor, active = true) {
+    const pinId = active && anchor.getAttribute("href")?.includes("/pin/") ? selectedKey(anchor) : null;
+    const picked = selected.has(pinId);
+    if (picked !== (anchor.getAttribute("data-pinterest-inbox-selected") === "true")) {
+      if (picked) anchor.setAttribute("data-pinterest-inbox-selected", "true");
       else anchor.removeAttribute("data-pinterest-inbox-selected");
-      // Only label image cards, not text links such as comment permalinks.
-      const state = anchor.querySelector?.("img") ? pinVisualState(pinId) : null;
-      if (state) {
-        if (anchor.getAttribute("data-pinterest-inbox-state") !== state) {
-          anchor.setAttribute("data-pinterest-inbox-state", state);
-          anchor.setAttribute("data-pinterest-inbox-label", PIN_LABELS[state]);
-        }
-      } else if (anchor.getAttribute("data-pinterest-inbox-state") !== null) {
-        anchor.removeAttribute("data-pinterest-inbox-state");
-        anchor.removeAttribute("data-pinterest-inbox-label");
-      }
+    }
+    // Only label image cards, not text links such as comment permalinks.
+    const badge = pinVisualState(pinId);
+    const state = badge && anchor.querySelector("img") ? badge : null;
+    if (picked || state) wroteMarks = true;
+    if (anchor.getAttribute("data-pinterest-inbox-state") === state) return;
+    if (state) {
+      anchor.setAttribute("data-pinterest-inbox-state", state);
+      anchor.setAttribute("data-pinterest-inbox-label", PIN_LABELS[state]);
+    } else {
+      anchor.removeAttribute("data-pinterest-inbox-state");
+      anchor.removeAttribute("data-pinterest-inbox-label");
     }
   }
 
-  let markFrame = null;
-  function scheduleMarks() {
-    if (markFrame !== null) return;
-    markFrame = requestAnimationFrame(() => { markFrame = null; refreshSelectionMarks(); });
+  function refreshSelectionMarks(pinId) {
+    // A single ID can have several copies on screen. Query those copies without
+    // holding on to cards removed by Pinterest's virtual list.
+    const selector = pinId ? `a[href*="/pin/${CSS.escape(pinId)}"]` : markedLinks;
+    for (const anchor of document.querySelectorAll(selector)) updateMark(anchor);
+  }
+
+  let markFrame = null, markPin = null;
+  function scheduleMarks(pinId) {
+    if (markFrame !== null) {
+      if (markPin !== pinId) markPin = null;
+      return;
+    }
+    markPin = pinId;
+    markFrame = requestAnimationFrame(() => {
+      markFrame = null;
+      if (!orphaned) refreshSelectionMarks(markPin);
+    });
   }
 
   function setPinState(pinId, state) {
     if (!pinId) return;
+    if (state === "saved") savedPins.add(pinId);
+    if ((pinStates.get(pinId) ?? null) === state) return;
     if (state) pinStates.set(pinId, state);
     else pinStates.delete(pinId);
-    if (state === "saved") savedPins.add(pinId);
-    scheduleMarks();
+    scheduleMarks(pinId);
   }
 
   function clearSelection() {
@@ -316,6 +336,12 @@
     try { if (chrome.runtime?.id) return true; } catch { /* invalidated */ }
     orphaned = true;
     observer?.disconnect();
+    abortBoardScan = true;
+    scanLinks?.clear();
+    currentJobs.clear();
+    selected.clear();
+    pinStates.clear();
+    savedPins.clear();
     root.remove();
     pageStyle.remove();
     document.documentElement?.removeAttribute("data-pinterest-inbox-enabled");
@@ -338,13 +364,40 @@
     }
   }
 
+  // Use the same mutation feed for live badges and the short-lived board scan.
+  // An href may be recycled, or an image added/removed inside an existing link.
+  let scanLinks = null;
+  function changedLinks(records, selector) {
+    const links = new Set();
+    for (const { target, type, attributeName, addedNodes } of records) {
+      if (type === "attributes") {
+        if (attributeName === "href" && target.localName === "a") links.add(target);
+        continue;
+      }
+      const parent = target.closest?.("a");
+      if (parent) links.add(parent);
+      for (const node of addedNodes) {
+        if (node.nodeType !== 1) continue;
+        if (node.localName === "a") links.add(node);
+        if (node.firstElementChild) for (const anchor of node.querySelectorAll(selector)) links.add(anchor);
+      }
+    }
+    return links;
+  }
+
   let observer = null;
-  observer = new MutationObserver(() => {
+  observer = new MutationObserver((records) => {
     ensureMounted();
     if (orphaned) return;
     refreshPageContext();
-    if (!selected.size && !pinStates.size && !savedPins.size) return;
-    scheduleMarks();
+    const marking = selected.size || pinStates.size || savedPins.size;
+    // A detached card can reappear after the user has cleared every badge.
+    if (!scanLinks && !marking && !wroteMarks) return;
+    for (const anchor of changedLinks(records, marking || scanLinks ? markedLinks : badgeLinks)) {
+      if (!anchor.isConnected) continue;
+      if (marking || wroteMarks) updateMark(anchor, marking);
+      if (scanLinks && anchor.getAttribute("href")?.includes("/pin/")) scanLinks.add(anchor);
+    }
   });
   observer.observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ["href", "data-pinterest-inbox-enabled"] });
   ensureMounted();
@@ -352,8 +405,11 @@
 
   // ---- Panel position, collapse and visibility ----
 
-  function viewportSize() {
-    return { width: window.innerWidth, height: window.innerHeight };
+  function clampPosition(anchor, panelWidth, panelHeight) {
+    return {
+      right: Math.round(Math.min(Math.max(8, anchor.right), Math.max(8, window.innerWidth - panelWidth - 8))),
+      top: Math.round(Math.min(Math.max(8, anchor.top), Math.max(8, window.innerHeight - Math.min(panelHeight, 120) - 8)))
+    };
   }
 
   // The panel is always anchored by its top-right corner, where the collapse button
@@ -365,22 +421,16 @@
       root.style.top = "78px";
       return;
     }
-    const { width, height } = viewportSize();
-    const panelWidth = panel.offsetWidth || 272;
-    const panelHeight = panel.offsetHeight || 48;
-    const right = Number.isFinite(width) ? Math.min(Math.max(8, position.right), Math.max(8, width - panelWidth - 8)) : position.right;
-    const top = Number.isFinite(height) ? Math.min(Math.max(8, position.top), Math.max(8, height - Math.min(panelHeight, 120) - 8)) : position.top;
-    root.style.right = `${Math.round(right)}px`;
-    root.style.top = `${Math.round(top)}px`;
+    const { right, top } = clampPosition(position, panel.offsetWidth || 272, panel.offsetHeight || 48);
+    root.style.right = `${right}px`;
+    root.style.top = `${top}px`;
   }
 
   // ---- Motion ----
-  // iOS-style: spring curves, width and height moving together with a small lag
-  // (never strictly one after the other), and content that stays still while the
-  // frame reveals or covers it like a mask. The frame pivots on the collapse button.
+  // The frame pivots on the collapse button and reveals the body at its full width.
   const SPRING = springCurve(0.42, 0.84);
-  const SPRING_SOFT = springCurve(0.36, 1);
-  const AXIS_LAG = 40;
+  const CLOSE_SPRING = springCurve(0.28, 0.86);
+  const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
   let finishMorph = null;
   const sectionMotion = new Map();
 
@@ -404,110 +454,93 @@
 
   function canAnimate() {
     if (typeof panel.animate !== "function" || typeof panel.getBoundingClientRect !== "function") return false;
-    return !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    return !reducedMotion?.matches;
   }
 
   function isShown(element) {
     return Boolean(element?.getClientRects?.().length);
   }
 
-  function bodyItems() {
-    return [shadow.querySelector(".modes"), shadow.getElementById("modeHint"), qualityToggle, qualityPanel, pinButton,
-      ...selectionArea.children, boardButton, progressArea, status, cancelButton].filter(isShown);
-  }
-
-  function frameOf() {
-    const rect = panel.getBoundingClientRect();
+  function frameOf(rect) {
     const style = getComputedStyle(panel);
     // The pill uses a 999px radius; clamp to half the height so it interpolates cleanly.
     const radius = Math.min(parseFloat(style.borderTopLeftRadius) || 0, rect.height / 2, rect.width / 2);
-    return { width: rect.width, height: rect.height, radius, padding: style.padding };
+    return { width: `${rect.width}px`, height: `${rect.height}px`, borderRadius: `${radius}px`, padding: style.padding };
   }
 
-  function animateFrame(first, last, leadAxis) {
-    const timing = (delay) => ({ duration: SPRING.duration, easing: SPRING.easing, delay, fill: "both" });
-    const widthDelay = leadAxis === "width" ? 0 : AXIS_LAG;
-    const heightDelay = leadAxis === "height" ? 0 : AXIS_LAG;
-    return [
-      panel.animate([{ width: `${first.width}px` }, { width: `${last.width}px` }], timing(widthDelay)),
-      panel.animate([
-        { height: `${first.height}px`, borderRadius: `${first.radius}px`, padding: first.padding },
-        { height: `${last.height}px`, borderRadius: `${last.radius}px`, padding: last.padding }
-      ], timing(heightDelay))
-    ];
-  }
-
-  function startMorph(bodyWidth) {
+  function animatePanel(collapsed) {
+    // Sample before settling any interrupted animation. Reversing mid-flight
+    // must start at the displayed size and opacity, not the previous target.
+    const start = panel.getBoundingClientRect();
+    const first = frameOf(start);
+    const opacity = body.hidden ? 0 : getComputedStyle(body).opacity;
+    const powerOpacity = body.hidden ? 0 : getComputedStyle(toggleEnabledButton).opacity;
+    const bodyWidth = collapsed ? body.getBoundingClientRect().width : null;
+    finishMorph?.();
+    for (const finish of sectionMotion.values()) finish();
+    applyCollapsed(collapsed);
+    if (position) applyPosition();
+    const end = panel.getBoundingClientRect();
+    const last = frameOf(end);
+    // The button already describes the target. Keep the contents present until
+    // the closing frame actually covers them.
+    if (collapsed) {
+      panel.classList.remove("collapsed");
+      body.hidden = false;
+    }
+    body.style.width = `${bodyWidth ?? body.getBoundingClientRect().width}px`;
     panel.classList.add("morphing");
-    if (bodyWidth) body.style.width = `${bodyWidth}px`;
-  }
-
-  function endMorph() {
-    panel.classList.remove("morphing");
-    body.style.width = "";
-  }
-
-  function runMorph(frames, items, onDone) {
-    let settled = false;
+    const spring = collapsed ? CLOSE_SPRING : SPRING;
+    const frame = panel.animate([first, last], { ...spring, fill: "both" });
+    const fade = (element, from, duration, delay) => element.animate(
+      [{ opacity: from }, { opacity: collapsed ? 0 : 1 }],
+      { duration, delay, easing: "ease-out", fill: "both" }
+    );
+    const animations = [
+      frame,
+      fade(body, opacity, collapsed ? 100 : 175, collapsed ? 0 : 35),
+      // The compact header has room for the title and chevron only.
+      fade(toggleEnabledButton, powerOpacity, collapsed ? 35 : 100, collapsed ? 0 : 175)
+    ];
+    // Near a viewport edge the two sizes have different clamped anchors.
+    // Move with the frame instead of jumping when it settles.
+    if (position && (start.right !== end.right || start.top !== end.top)) {
+      animations.push(root.animate([
+        { transform: `translate(${start.right - end.right}px,${start.top - end.top}px)` },
+        { transform: "none" }
+      ], { ...spring, fill: "both" }));
+    }
     const settle = () => {
-      if (settled) return;
-      settled = true;
-      onDone?.();
-      frames.forEach((animation) => animation.cancel());
-      items.forEach((animation) => animation.cancel());
-      endMorph();
+      if (finishMorph !== settle) return;
       finishMorph = null;
+      applyCollapsed(collapsed);
+      panel.classList.remove("morphing");
+      body.style.width = "";
+      for (const animation of animations) animation.cancel();
+      if (position) applyPosition();
     };
     finishMorph = settle;
-    Promise.all(frames.map((animation) => animation.finished)).then(settle, () => {});
-  }
-
-  function expandAnimated() {
-    const first = frameOf();
-    applyCollapsed(false);
-    const last = frameOf();
-    startMorph(body.getBoundingClientRect().width);
-    const frames = animateFrame(first, last, "width");
-    // Controls surface as the frame opens beneath them; content never moves with the frame.
-    const items = [toggleEnabledButton, ...bodyItems()].map((element, index) => element.animate(
-      [{ opacity: 0, transform: "translateY(-6px) scale(.98)", filter: "blur(3px)" }, { opacity: 1, transform: "none", filter: "none" }],
-      { duration: SPRING_SOFT.duration, easing: SPRING_SOFT.easing, delay: 60 + index * 22, fill: "backwards" }
-    ));
-    runMorph(frames, [], null);
-    // Item animations finish on their own; only jump them when interrupted.
-    const interrupt = finishMorph;
-    finishMorph = () => { items.forEach((animation) => animation.finish()); interrupt(); };
-  }
-
-  function collapseAnimated() {
-    const first = frameOf();
-    const bodyWidth = body.getBoundingClientRect().width;
-    // Measure the pill without painting it, then keep the content in place while
-    // the frame folds up from the bottom and pulls in toward the button.
-    applyCollapsed(true);
-    const last = frameOf();
-    applyCollapsed(false);
-    startMorph(bodyWidth);
-    const items = [toggleEnabledButton, ...bodyItems()].map((element) => element.animate(
-      [{ opacity: 1, filter: "none" }, { opacity: 0, filter: "blur(2px)" }],
-      { duration: 160, easing: "cubic-bezier(.3,0,.8,.15)", fill: "forwards" }
-    ));
-    runMorph(animateFrame(first, last, "height"), items, () => applyCollapsed(true));
+    frame.finished.then(settle, settle);
   }
 
   // Sections inside the panel open like an accordion so content below glides.
   function toggleSection(element, show) {
-    sectionMotion.get(element)?.();
-    if (element.hidden === !show) return;
-    if (!canAnimate() || !isShown(panel)) { element.hidden = !show; return; }
+    const last = sectionMotion.get(element);
+    if (!last && element.hidden === !show) return;
+    if (!canAnimate() || !isShown(panel)) { last?.(); element.hidden = !show; return; }
+    const pose = () => {
+      const style = getComputedStyle(element);
+      return { height: `${element.getBoundingClientRect().height}px`, marginTop: style.marginTop, opacity: style.opacity, transform: style.transform };
+    };
+    const current = last ? pose() : null;
+    last?.();
     if (show) element.hidden = false;
-    const style = getComputedStyle(element);
     const gap = parseFloat(getComputedStyle(element.parentElement).rowGap) || 0;
-    const open = { height: `${element.getBoundingClientRect().height}px`, marginTop: style.marginTop, opacity: 1, transform: "none" };
-    const closed = { height: "0px", marginTop: `${(parseFloat(style.marginTop) || 0) - gap}px`, opacity: 0, transform: "translateY(-4px)" };
+    const open = pose();
+    const closed = { height: "0px", marginTop: `${(parseFloat(open.marginTop) || 0) - gap}px`, opacity: 0, transform: "translateY(-4px)" };
     element.style.overflow = "hidden";
-    const animation = element.animate(show ? [closed, open] : [open, closed], {
-      duration: show ? SPRING.duration : Math.round(SPRING.duration * 0.7), easing: SPRING.easing, fill: "both"
+    const animation = element.animate([current ?? (show ? closed : open), show ? open : closed], {
+      ...(show ? SPRING : CLOSE_SPRING), fill: "both"
     });
     let settled = false;
     const settle = () => {
@@ -531,14 +564,21 @@
   }
 
   function setCollapsed(collapsed, persist = true, animate = persist) {
-    finishMorph?.();
-    if (animate && canAnimate() && body.hidden !== collapsed) {
-      if (collapsed) collapseAnimated();
-      else expandAnimated();
-    } else applyCollapsed(collapsed);
+    if (animate && canAnimate() && isShown(panel) && (finishMorph || body.hidden !== collapsed)) {
+      animatePanel(collapsed);
+    } else {
+      finishMorph?.();
+      applyCollapsed(collapsed);
+      if (position) applyPosition();
+    }
     if (persist) storageSet({ panelCollapsed: collapsed });
-    if (position) requestAnimationFrame(applyPosition);
   }
+
+  reducedMotion?.addEventListener("change", () => {
+    if (!reducedMotion.matches) return;
+    finishMorph?.();
+    for (const finish of sectionMotion.values()) finish();
+  });
 
   function setPanelHidden(hidden, persist = true) {
     panelHidden = hidden;
@@ -551,17 +591,28 @@
   let drag = null;
   head.addEventListener("pointerdown", (event) => {
     if (event.button !== 0 || event.target?.closest?.("button")) return;
+    finishMorph?.();
     const rect = root.getBoundingClientRect();
-    drag = { dx: rect.right - event.clientX, dy: event.clientY - rect.top, startX: event.clientX, startY: event.clientY, moved: false };
+    drag = { rect, startX: event.clientX, startY: event.clientY, moved: false };
     head.setPointerCapture?.(event.pointerId);
   });
   head.addEventListener("pointermove", (event) => {
     if (!drag) return;
     if (!drag.moved && Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < 4) return;
-    drag.moved = true;
-    head.classList.add("dragging");
-    position = { right: viewportSize().width - (event.clientX + drag.dx), top: event.clientY - drag.dy };
-    applyPosition();
+    if (!drag.moved) { drag.moved = true; head.classList.add("dragging"); }
+    const { rect, startX, startY } = drag;
+    position = clampPosition({
+      right: window.innerWidth - rect.right - (event.clientX - startX),
+      top: rect.top + event.clientY - startY
+    }, rect.width, rect.height);
+    // Move the compositor layer once per frame and commit the final CSS anchor on release.
+    if (drag.frame != null) return;
+    const moving = drag;
+    moving.frame = requestAnimationFrame(() => {
+      if (drag !== moving) return;
+      moving.frame = null;
+      root.style.transform = `translate3d(${window.innerWidth - rect.right - position.right}px,${position.top - rect.top}px,0)`;
+    });
   });
   const endDrag = (event) => {
     if (!drag) return;
@@ -569,7 +620,11 @@
     drag = null;
     head.classList.remove("dragging");
     head.releasePointerCapture?.(event.pointerId);
-    if (moved) storageSet({ panelAnchor: position });
+    if (moved) {
+      root.style.transform = "";
+      applyPosition();
+      storageSet({ panelAnchor: position });
+    }
     else if (body.hidden && event.type === "pointerup") setCollapsed(false);
   };
   head.addEventListener("pointerup", endDrag);
@@ -580,7 +635,7 @@
     applyPosition();
     storageSet({ panelAnchor: null });
   });
-  window.addEventListener?.("resize", () => { if (position) applyPosition(); });
+  window.addEventListener?.("resize", () => { if (position && !drag) applyPosition(); });
 
   // ---- Queue submission ----
 
@@ -693,24 +748,30 @@
       void enqueueAssets([asset], 0, false, "", true);
       return;
     }
-    const key = selectedKey(anchor);
+    const key = asset.pinId;
     if (selected.has(key)) {
       selected.delete(key);
     } else {
       selected.set(key, asset);
     }
     refreshSelectedUi();
-    refreshSelectionMarks();
+    refreshSelectionMarks(key);
     setStatus(`已选择 ${selected.size} 张静态图片。${savedPins.has(key) ? "这张此前下载过，会覆盖同名文件。" : ""}`);
   }, true);
 
   function collectVisiblePins(assets, skippedKeys) {
     let added = 0;
-    for (const anchor of document.querySelectorAll('a[href*="/pin/"]')) {
-      const key = selectedKey(anchor) ?? anchor.href;
-      if (assets.has(key) || skippedKeys.has(key)) continue;
-      const result = assetFromAnchor(anchor);
+    const boardSlug = shared.boardSlugFromUrl(location.href);
+    for (const anchor of scanLinks) {
+      if (!anchor.isConnected || !anchor.getAttribute("href")?.includes("/pin/")) { scanLinks.delete(anchor); continue; }
+      const pinId = selectedKey(anchor);
+      const key = pinId ?? anchor.href;
+      if (assets.has(key)) { scanLinks.delete(anchor); continue; }
+      const result = assetFromAnchor(anchor, pinId, boardSlug);
+      // A placeholder can get a real image or srcset without a new anchor.
+      if (!result.retry) scanLinks.delete(anchor);
       if (result.asset) {
+        skippedKeys.delete(key);
         assets.set(key, result.asset);
         added += 1;
       } else {
@@ -740,27 +801,31 @@
     progress.removeAttribute("value");
     shadow.getElementById("progressPhase").textContent = "扫描图版";
     for (const id of ["successCount", "skippedCount", "failedCount"]) shadow.getElementById(id).textContent = "0";
-    try { for (let step = 0; step < 1000; step += 1) {
-      if (abortBoardScan || location.pathname !== originalPath) break;
-      const added = collectVisiblePins(assets, skippedKeys);
-      const height = document.documentElement.scrollHeight;
-      const nearBottom = window.scrollY + window.innerHeight >= height - 32;
-      stableRounds = added === 0 && height === previousHeight && nearBottom ? stableRounds + 1 : 0;
-      setStatus(`正在扫描图版：发现 ${assets.size} 张，跳过 ${skippedKeys.size} 项…`);
-      shadow.getElementById("progressCount").textContent = `发现 ${assets.size} 张`;
-      qualitySummary.textContent = `扫描中 · ${assets.size} 张`;
-      if (stableRounds >= 5) {
-        reachedSafetyLimit = false;
-        break;
+    try {
+      scanLinks = new Set(document.querySelectorAll('a[href*="/pin/"]'));
+      for (let step = 0; step < 1000; step += 1) {
+        if (abortBoardScan || location.pathname !== originalPath) break;
+        const added = collectVisiblePins(assets, skippedKeys);
+        const height = document.documentElement.scrollHeight;
+        const nearBottom = window.scrollY + window.innerHeight >= height - 32;
+        stableRounds = added === 0 && height === previousHeight && nearBottom ? stableRounds + 1 : 0;
+        setStatus(`正在扫描图版：发现 ${assets.size} 张，跳过 ${skippedKeys.size} 项…`);
+        shadow.getElementById("progressCount").textContent = `发现 ${assets.size} 张`;
+        qualitySummary.textContent = `扫描中 · ${assets.size} 张`;
+        if (stableRounds >= 5) {
+          reachedSafetyLimit = false;
+          break;
+        }
+        previousHeight = height;
+        window.scrollTo({ top: Math.min(window.scrollY + Math.max(640, window.innerHeight * 0.85), height), behavior: "auto" });
+        await new Promise((resolve) => setTimeout(resolve, 700));
       }
-      previousHeight = height;
-      window.scrollTo({ top: Math.min(window.scrollY + Math.max(640, window.innerHeight * 0.85), height), behavior: "auto" });
-      await new Promise((resolve) => setTimeout(resolve, 700));
-    } } catch (error) {
+    } catch (error) {
       abortBoardScan = true;
       setStatus(`扫描未完成：${error.message}`, "error");
       return;
     } finally {
+      scanLinks = null;
       if (location.pathname === originalPath) window.scrollTo({ top: originalScrollY, behavior: "auto" });
       scanningBoard = false;
       setBusy(Boolean(currentJobId));
@@ -816,7 +881,7 @@
     if (currentJobId || scanningBoard) return;
     clearSelection(); setStatus("已清空选择。");
   });
-  collapseButton.addEventListener("click", () => setCollapsed(!body.hidden));
+  collapseButton.addEventListener("click", () => setCollapsed(collapseButton.getAttribute("aria-expanded") !== "false"));
   boardButton.addEventListener("click", (event) => void collectWholeBoard(Boolean(event?.shiftKey)));
   toggleEnabledButton.addEventListener("click", async () => {
     enabled = !enabled;
@@ -892,6 +957,7 @@
         }
       }
       currentJobId = null;
+      currentJobs.clear();
       cancellingQueue = false;
       setBusy(false);
       if (value.cancelled) setStatus(`任务已取消，已保存的 ${value.success} 张图片仍保留。`);
@@ -905,6 +971,7 @@
   }
 
   chrome.runtime.onMessage.addListener((message) => {
+    if (orphaned) return;
     if (message?.type === "pinterestInboxTogglePanel") {
       setPanelHidden(!panelHidden);
       return;
@@ -919,21 +986,34 @@
     renderProgress(message.status);
   });
 
-  function applySavedPins(record) {
-    savedPins.clear();
-    for (const pinId of Object.keys(record ?? {})) savedPins.add(pinId);
-    scheduleMarks();
+  function applySavedPins(record, previous) {
+    const next = record ?? {};
+    for (const id of savedPins) if (!Object.hasOwn(next, id)) {
+      // Drop old session badges when bounded history actually evicts them.
+      // A successful item report can arrive before its storage write.
+      if (pinStates.get(id) === "saved") {
+        if (!previous || !Object.hasOwn(previous, id)) continue;
+        pinStates.delete(id);
+      }
+      savedPins.delete(id);
+      if (!pinStates.has(id)) scheduleMarks(id);
+    }
+    for (const id of Object.keys(next)) if (!savedPins.has(id)) {
+      savedPins.add(id);
+      if (!pinStates.has(id)) scheduleMarks(id);
+    }
   }
 
   try {
     chrome.storage.onChanged?.addListener((changes, area) => {
-      if (area !== "local") return;
-      if (changes.savedPins) applySavedPins(changes.savedPins.newValue);
+      if (orphaned || area !== "local") return;
+      if (changes.savedPins) applySavedPins(changes.savedPins.newValue, changes.savedPins.oldValue);
       if (changes.panelHidden && Boolean(changes.panelHidden.newValue) !== panelHidden) setPanelHidden(Boolean(changes.panelHidden.newValue), false);
     });
   } catch { /* storage events unavailable */ }
 
   chrome.storage.local.get(["downloadQuality", "downloadQualityVersion", "savedPins", "panelAnchor", "panelCollapsed", "panelHidden"], (values) => {
+    if (orphaned) return;
     values = values ?? {};
     applySavedPins(values.savedPins);
     if (values.panelAnchor && Number.isFinite(values.panelAnchor.right) && Number.isFinite(values.panelAnchor.top)) {
